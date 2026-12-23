@@ -12,7 +12,7 @@ use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, HotkeyMode};
+use crate::config::{Config, HotkeyMode, UiLang};
 
 pub const VIRTUAL_KEYBOARD_NAME: &str = "voxlink virtual keyboard";
 pub const MIN_HOLD_THRESHOLD_MS: u64 = 80;
@@ -20,7 +20,7 @@ pub const MAX_HOLD_THRESHOLD_MS: u64 = 1000;
 const HOTPLUG_RESCAN_INTERVAL: Duration = Duration::from_secs(3);
 
 pub const HOTKEY_PRESETS: &[(&str, &str)] = &[
-    ("grave", "` / ё"),
+    ("grave", "` / ~"),
     ("rightalt", "Right Alt"),
     ("f8", "F8"),
     ("f9", "F9"),
@@ -99,7 +99,8 @@ pub fn parse_key_code(raw: &str) -> Option<KeyCode> {
     }
     let lower = trimmed.to_lowercase();
     match lower.as_str() {
-        "grave" | "`" | "~" | "ё" | "tilde" | "backtick" | "key_grave" => Some(KeyCode::KEY_GRAVE),
+        "grave" | "`" | "~" | "ё" | "º" | "ª" | "^" | "°" | "²" | "tilde" | "backtick"
+        | "key_grave" => Some(KeyCode::KEY_GRAVE),
         "rightalt" | "ralt" | "altgr" | "right_alt" | "key_rightalt" => Some(KeyCode::KEY_RIGHTALT),
         "leftalt" | "lalt" | "left_alt" | "key_leftalt" => Some(KeyCode::KEY_LEFTALT),
         "rightctrl" | "rctrl" | "right_ctrl" | "key_rightctrl" => Some(KeyCode::KEY_RIGHTCTRL),
@@ -136,15 +137,43 @@ pub fn parse_key_code(raw: &str) -> Option<KeyCode> {
     }
 }
 
+pub fn grave_key_label(lang: UiLang) -> &'static str {
+    match lang {
+        UiLang::En | UiLang::Zh => "` / ~",
+        UiLang::Es => "º / ª",
+        UiLang::De => "^ / °",
+        UiLang::Ru => "` / ё",
+        UiLang::Fr => "²",
+    }
+}
+
 pub fn key_display_label(raw: &str) -> String {
+    key_display_label_for_lang(raw, UiLang::En)
+}
+
+pub fn key_display_label_for_lang(raw: &str, lang: UiLang) -> String {
     let lower = raw.trim().to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "grave"
+            | "key_grave"
+            | "`"
+            | "~"
+            | "ё"
+            | "º"
+            | "ª"
+            | "^"
+            | "°"
+            | "²"
+            | "tilde"
+            | "backtick"
+    ) {
+        return grave_key_label(lang).to_string();
+    }
     for (id, label) in HOTKEY_PRESETS {
         if *id == lower || format!("key_{id}") == lower {
             return (*label).to_string();
         }
-    }
-    if lower == "`" || lower == "ё" || lower == "tilde" || lower == "backtick" {
-        return "` / ё".to_string();
     }
     raw.trim().to_uppercase()
 }
@@ -1002,6 +1031,16 @@ mod tests {
         assert_eq!(parse_key_code("grave"), Some(KeyCode::KEY_GRAVE));
         assert_eq!(parse_key_code("`"), Some(KeyCode::KEY_GRAVE));
         assert_eq!(parse_key_code("ё"), Some(KeyCode::KEY_GRAVE));
+        assert_eq!(parse_key_code("º"), Some(KeyCode::KEY_GRAVE));
+        assert_eq!(parse_key_code("^"), Some(KeyCode::KEY_GRAVE));
+        assert_eq!(parse_key_code("²"), Some(KeyCode::KEY_GRAVE));
+        assert_eq!(key_display_label_for_lang("grave", UiLang::En), "` / ~");
+        assert_eq!(key_display_label_for_lang("grave", UiLang::Es), "º / ª");
+        assert_eq!(key_display_label_for_lang("grave", UiLang::De), "^ / °");
+        assert_eq!(key_display_label_for_lang("grave", UiLang::Ru), "` / ё");
+        assert_eq!(key_display_label_for_lang("grave", UiLang::Fr), "²");
+        assert_eq!(key_display_label_for_lang("grave", UiLang::Zh), "` / ~");
+        assert_eq!(key_display_label("grave"), "` / ~");
         assert_eq!(parse_key_code("KEY_GRAVE"), Some(KeyCode::KEY_GRAVE));
         assert_eq!(parse_key_code("rightalt"), Some(KeyCode::KEY_RIGHTALT));
         assert_eq!(parse_key_code("f9"), Some(KeyCode::KEY_F9));

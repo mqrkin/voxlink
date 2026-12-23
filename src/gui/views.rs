@@ -667,7 +667,7 @@ fn render_sidebar(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut GuiSt
 
     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        let hk_hint = format_hotkey_footer_hint(&state.config, t);
+        let hk_hint = format_hotkey_footer_hint(&state.config, state.ui_lang, t);
         ui.label(RichText::new(hk_hint).size(10.5).color(palette.muted_fg));
 
         let (icon, label) = if palette.is_dark {
@@ -773,7 +773,7 @@ fn render_dashboard_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let hk_short = format_hotkey_button_hint(&state.config, t);
+            let hk_short = format_hotkey_button_hint(&state.config, state.ui_lang, t);
             let toggle_resp = if active {
                 destructive_button(ui, palette, &format!("{} ({hk_short})", t.stop_dictation))
             } else {
@@ -1782,7 +1782,10 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                         }
                     }
                     egui::Event::Text(txt)
-                        if txt == "`" || txt == "~" || txt == "ё" || txt == "Ё" =>
+                        if matches!(
+                            txt.as_str(),
+                            "`" | "~" | "ё" | "Ё" | "º" | "ª" | "^" | "°" | "²"
+                        ) =>
                     {
                         return Some(Some("grave".to_string()));
                     }
@@ -1869,11 +1872,16 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 let cur_norm = state.config.hotkey_key.trim().to_lowercase();
                 for (id, label) in HOTKEY_PRESETS {
+                    let display_label = if *id == "grave" {
+                        hotkey::grave_key_label(state.ui_lang)
+                    } else {
+                        *label
+                    };
                     let selected = cur_norm == *id || cur_norm == format!("key_{id}");
                     let resp = if selected {
-                        primary_button(ui, palette, label)
+                        primary_button(ui, palette, display_label)
                     } else {
-                        outline_button(ui, palette, label)
+                        outline_button(ui, palette, display_label)
                     };
                     if resp.clicked() && !selected {
                         state.config.hotkey_key = (*id).to_string();
@@ -1921,7 +1929,10 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                         &format!(
                             "{}: {}",
                             t.active_key_prefix,
-                            hotkey::key_display_label(&state.config.hotkey_key)
+                            hotkey::key_display_label_for_lang(
+                                &state.config.hotkey_key,
+                                state.ui_lang
+                            )
                         ),
                     );
                 }
@@ -2068,18 +2079,18 @@ fn egui_key_to_evdev_name(key: egui::Key) -> Option<&'static str> {
     }
 }
 
-fn format_hotkey_footer_hint(cfg: &Config, t: &Strings) -> String {
+fn format_hotkey_footer_hint(cfg: &Config, lang: UiLang, t: &Strings) -> String {
     match cfg.hotkey_mode {
         HotkeyMode::Hold => format!(
             "{}: {}  ·  {}: Mod+Shift+V",
             t.hint_hold,
-            hotkey::key_display_label(&cfg.hotkey_key),
+            hotkey::key_display_label_for_lang(&cfg.hotkey_key, lang),
             t.hint_cancel,
         ),
         HotkeyMode::Toggle => format!(
             "{}: {}  ·  {}: Mod+Shift+V",
             t.hint_toggle,
-            hotkey::key_display_label(&cfg.hotkey_key),
+            hotkey::key_display_label_for_lang(&cfg.hotkey_key, lang),
             t.hint_cancel,
         ),
         HotkeyMode::Disabled => format!(
@@ -2089,14 +2100,14 @@ fn format_hotkey_footer_hint(cfg: &Config, t: &Strings) -> String {
     }
 }
 
-fn format_hotkey_button_hint(cfg: &Config, t: &Strings) -> String {
+fn format_hotkey_button_hint(cfg: &Config, lang: UiLang, t: &Strings) -> String {
     match cfg.hotkey_mode {
         HotkeyMode::Hold => format!(
             "{} {}",
             t.hint_hold,
-            hotkey::key_display_label(&cfg.hotkey_key)
+            hotkey::key_display_label_for_lang(&cfg.hotkey_key, lang)
         ),
-        HotkeyMode::Toggle => hotkey::key_display_label(&cfg.hotkey_key),
+        HotkeyMode::Toggle => hotkey::key_display_label_for_lang(&cfg.hotkey_key, lang),
         HotkeyMode::Disabled => "Mod+V".to_string(),
     }
 }

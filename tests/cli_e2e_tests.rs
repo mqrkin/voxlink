@@ -395,7 +395,7 @@ fn fresh_user_daemon_lifecycle_ipc_roundtrip_and_clean_sigterm_shutdown() {
     );
     assert!(last_stdout.contains("State: Idle"), "stdout: {last_stdout}");
     assert!(
-        last_stdout.contains("Hotkey: hold · ` / ё (disabled)"),
+        last_stdout.contains("Hotkey: hold · ` / ~ (disabled)"),
         "stdout: {last_stdout}"
     );
 

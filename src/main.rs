@@ -92,7 +92,10 @@ async fn run() -> Result<(), VoxError> {
                     println!(
                         "Hotkey: {} · {} ({hk_state})",
                         st.hotkey.mode.as_str(),
-                        voxlink::hotkey::key_display_label(&st.hotkey.key),
+                        voxlink::hotkey::key_display_label_for_lang(
+                            &st.hotkey.key,
+                            cfg.ui_language,
+                        ),
                     );
                     Ok(())
                 }
