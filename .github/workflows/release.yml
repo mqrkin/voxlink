@@ -1,9 +1,7 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -58,11 +56,11 @@ jobs:
           path: dist/*
 
   fedora-rpm:
-    name: Fedora 41 (.rpm)
+    name: Fedora (.rpm)
     needs: [ubuntu-deb-tarballs]
     runs-on: ubuntu-24.04
     container:
-      image: fedora:41
+      image: fedora:latest
     steps:
       - name: Install RPM packaging tools
         run: dnf install -y --setopt=install_weak_deps=False rpm-build tar gzip
@@ -111,6 +109,7 @@ jobs:
       - name: Build .pkg.tar.zst via makepkg
         run: |
           useradd -m builder
+          git config --global --add safe.directory '*'
           mkdir -p /tmp/pkgbuild dist
           VERSION="$(sed -nE 's/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' Cargo.toml | head -n 1)"
           git archive --prefix="voxlink-${VERSION}/" -o "/tmp/pkgbuild/voxlink-${VERSION}.tar.gz" HEAD
