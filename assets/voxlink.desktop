@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=VoxLink
+GenericName=Android Wi-Fi Mic & Voice Dictation
+Comment=Zero-app Android Wi-Fi PipeWire microphone and git-aware offline Parakeet/Whisper voice dictation
+Exec=voxlink gui
+Icon=voxlink
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=voice;mic;microphone;dictation;parakeet;whisper;android;adb;scrcpy;
+StartupNotify=false
+StartupWMClass=voxlink
+Actions=HUD;
+
+[Desktop Action HUD]
+Name=Open Compact HUD
+Exec=voxlink gui --hud

@@ -1,0 +1,45 @@
+# Maintainer: mqrkin <https://github.com/mqrkin/voxlink>
+pkgname=voxlink
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Zero-app Android Wi-Fi PipeWire microphone and git-aware offline Parakeet/Whisper voice dictation'
+arch=('x86_64')
+url='https://github.com/mqrkin/voxlink'
+license=('MIT')
+depends=('pipewire' 'wl-clipboard' 'fontconfig' 'libxkbcommon' 'wayland')
+optdepends=(
+    'android-tools: Android Wireless Debugging / USB mic bridge (adb)'
+    'scrcpy: zero-app Android audio-only virtual microphone stream'
+    'wtype: Wayland text paste injection'
+    'ydotool: fallback Wayland/X11 paste injection'
+    'ffmpeg: Opus compression for cloud STT uploads > 500 KB'
+    'git: coding-context hotword extraction'
+)
+makedepends=('rust' 'cargo' 'pkgconf' 'openssl')
+options=('!lto')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/mqrkin/voxlink/archive/refs/tags/v${pkgver}.tar.gz")
+# Run `updpkgsums` after tagging a release.
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${pkgname}-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --frozen
+}
+
+package() {
+    cd "${pkgname}-${pkgver}"
+    install -Dm755 target/release/voxlink "$pkgdir/usr/bin/voxlink"
+    install -Dm644 systemd/voxlink.service "$pkgdir/usr/lib/systemd/user/voxlink.service"
+    install -Dm644 assets/voxlink.desktop "$pkgdir/usr/share/applications/voxlink.desktop"
+    install -Dm644 assets/voxlink.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/voxlink.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/${pkgname}/README.md"
+}

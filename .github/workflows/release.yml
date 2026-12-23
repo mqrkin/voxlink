@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  ubuntu-deb-tarballs:
+    name: Ubuntu 24.04 (.deb + full & cloud-only .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev fontconfig libfontconfig1-dev \
+            libwayland-dev libxkbcommon-dev desktop-file-utils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build full and cloud-only release binaries
+        run: |
+          VERSION="$(sed -nE 's/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p dist
+
+          cargo build --release --locked
+          ! ldd target/release/voxlink | grep -Eq 'libGLX\.so|libonnxruntime\.so'
+          chmod +x scripts/package-deb.sh
+          ./scripts/package-deb.sh --binary target/release/voxlink --out-dir dist
+
+          mkdir -p /tmp/pkg-full/voxlink-v${VERSION}-x86_64-linux-gnu/systemd
+          install -m755 target/release/voxlink /tmp/pkg-full/voxlink-v${VERSION}-x86_64-linux-gnu/voxlink
+          install -m644 systemd/voxlink.service /tmp/pkg-full/voxlink-v${VERSION}-x86_64-linux-gnu/systemd/voxlink.service
+          install -m644 LICENSE README.md /tmp/pkg-full/voxlink-v${VERSION}-x86_64-linux-gnu/
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C /tmp/pkg-full \
+            -czf "dist/voxlink-v${VERSION}-x86_64-linux-gnu.tar.gz" "voxlink-v${VERSION}-x86_64-linux-gnu"
+
+          cargo build --release --locked --no-default-features
+          ! ldd target/release/voxlink | grep -Eq 'libGLX\.so|libonnxruntime\.so'
+          mkdir -p /tmp/pkg-slim/voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only/systemd
+          install -m755 target/release/voxlink /tmp/pkg-slim/voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only/voxlink
+          install -m644 systemd/voxlink.service /tmp/pkg-slim/voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only/systemd/voxlink.service
+          install -m644 LICENSE README.md /tmp/pkg-slim/voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only/
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C /tmp/pkg-slim \
+            -czf "dist/voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only.tar.gz" "voxlink-v${VERSION}-x86_64-linux-gnu-cloud-only"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-ubuntu
+          path: dist/*
+
+  fedora-rpm:
+    name: Fedora 41 (.rpm)
+    needs: [ubuntu-deb-tarballs]
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - name: Install RPM packaging tools
+        run: dnf install -y --setopt=install_weak_deps=False rpm-build tar gzip
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu
+          path: dist-in
+
+      - name: Build Fedora .rpm
+        run: |
+          VERSION="$(sed -nE 's/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p /tmp/rpmbuild/{SOURCES,SPECS,RPMS,SRPMS,BUILD} dist
+          tar -xzf "dist-in/voxlink-v${VERSION}-x86_64-linux-gnu.tar.gz" -C /tmp
+          install -m755 "/tmp/voxlink-v${VERSION}-x86_64-linux-gnu/voxlink" /tmp/rpmbuild/SOURCES/voxlink
+          install -m644 systemd/voxlink.service /tmp/rpmbuild/SOURCES/voxlink.service
+          install -m644 assets/voxlink.desktop /tmp/rpmbuild/SOURCES/voxlink.desktop
+          install -m644 assets/voxlink.svg /tmp/rpmbuild/SOURCES/voxlink.svg
+          install -m644 LICENSE README.md /tmp/rpmbuild/SOURCES/
+          sed "s/^Version:.*/Version:        ${VERSION}/" packaging/voxlink.spec > /tmp/rpmbuild/SPECS/voxlink.spec
+          rpmbuild --define "_topdir /tmp/rpmbuild" -bb /tmp/rpmbuild/SPECS/voxlink.spec
+          cp /tmp/rpmbuild/RPMS/x86_64/voxlink-*.rpm dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-fedora
+          path: dist/*.rpm
+
+  arch-pkg:
+    name: Arch Linux (.pkg.tar.zst)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build and packaging dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust pkgconf openssl fontconfig wayland libxkbcommon desktop-file-utils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build .pkg.tar.zst via makepkg
+        run: |
+          useradd -m builder
+          mkdir -p /tmp/pkgbuild dist
+          VERSION="$(sed -nE 's/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' Cargo.toml | head -n 1)"
+          git archive --prefix="voxlink-${VERSION}/" -o "/tmp/pkgbuild/voxlink-${VERSION}.tar.gz" HEAD
+          cp packaging/aur/PKGBUILD /tmp/pkgbuild/PKGBUILD
+          sed -i "s|^source=.*|source=(\"voxlink-${VERSION}.tar.gz\")|" /tmp/pkgbuild/PKGBUILD
+          sed -i "s|^sha256sums=.*|sha256sums=('SKIP')|" /tmp/pkgbuild/PKGBUILD
+          chown -R builder:builder /tmp/pkgbuild
+          su - builder -c "cd /tmp/pkgbuild && makepkg -f --noconfirm"
+          cp /tmp/pkgbuild/voxlink-*.pkg.tar.zst dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-arch
+          path: dist/*.pkg.tar.zst
+
+  publish:
+    name: Publish GitHub Release
+    needs: [ubuntu-deb-tarballs, fedora-rpm, arch-pkg]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.deb *.rpm *.pkg.tar.zst *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

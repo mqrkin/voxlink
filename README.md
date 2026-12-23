@@ -47,9 +47,42 @@ VoxLink builds into a single Rust binary and orchestrates standard Linux desktop
 - **Required for virtual mic**: `adb`, `scrcpy` (audio support), PipeWire (`pactl`, `pw-link`, `pw-dump`, `pw-record`)
 - **Required for Wayland paste**: `wl-copy` (`wl-clipboard`) and `wtype` (or `ydotool`)
 - **Optional**: `ffmpeg` (auto-compresses recordings `> 500 KB` to 32 kbps Opus before upload), `git` (for coding-context vocabulary extraction)
-- **Build-time (Linux)**: Rust toolchain (`edition = 2024`), `pkg-config`, `fontconfig`, `libfontconfig1-dev`, `libwayland-dev`, `libxkbcommon-dev`
+- **Build-time (Linux)**: Rust toolchain (`edition = 2024`), `pkg-config`, `libssl-dev` (`openssl-devel`), `fontconfig`, `libfontconfig1-dev`, `libwayland-dev`, `libxkbcommon-dev`
 
 ## Quick Start
+
+### Prebuilt Releases (GitHub Releases)
+
+Download native packages and verify `SHA256SUMS.txt` from `https://github.com/mqrkin/voxlink/releases`:
+
+**Debian / Ubuntu / Mint (`.deb`):**
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+sudo apt install ./voxlink_*_amd64.deb
+```
+
+**Fedora / RHEL / openSUSE (`.rpm`):**
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+sudo dnf install ./voxlink-*.x86_64.rpm
+```
+
+**Arch Linux / CachyOS / Manjaro (`.pkg.tar.zst` or `packaging/aur/PKGBUILD`):**
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+sudo pacman -U ./voxlink-*-x86_64.pkg.tar.zst
+```
+
+**Any Linux distro (`.tar.gz` — full with offline Parakeet or slim `cloud-only`):**
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf voxlink-v0.1.1-x86_64-linux-gnu.tar.gz
+install -Dm755 voxlink-v0.1.1-x86_64-linux-gnu/voxlink ~/.local/bin/voxlink
+```
 
 ### Build from source
 
