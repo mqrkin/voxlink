@@ -49,6 +49,7 @@ pub struct Strings {
     pub git_context_hint: &'static str,
     pub last_dictation: &'static str,
     pub copy: &'static str,
+    pub copied: &'static str,
     pub no_dictations_yet: &'static str,
 
     // Pairing
@@ -193,6 +194,7 @@ static EN: Strings = Strings {
     git_context_hint: "Focus a terminal or IDE to load repo terms",
     last_dictation: "Last Dictation",
     copy: "Copy",
+    copied: "Copied",
     no_dictations_yet: "No dictations recorded yet.",
     pairing_title: "Android Pairing",
     pairing_subtitle: "Zero-app ADB Wireless Debugging & USB audio bridge",
@@ -325,6 +327,7 @@ static RU: Strings = Strings {
     git_context_hint: "Переключись на терминал или IDE, чтобы подтянуть термины репо",
     last_dictation: "Последняя диктовка",
     copy: "Копировать",
+    copied: "Скопировано",
     no_dictations_yet: "Пока нет ни одной диктовки.",
     pairing_title: "Подключение Android",
     pairing_subtitle: "Отладка по Wi-Fi (ADB) или USB без приложений на телефоне",
@@ -457,6 +460,7 @@ static ES: Strings = Strings {
     git_context_hint: "Enfoca una terminal o IDE para cargar términos del repositorio",
     last_dictation: "Último dictado",
     copy: "Copiar",
+    copied: "Copiado",
     no_dictations_yet: "Aún no hay dictados.",
     pairing_title: "Vinculación Android",
     pairing_subtitle: "Depuración inalámbrica ADB y audio USB sin app en el teléfono",
@@ -589,6 +593,7 @@ static DE: Strings = Strings {
     git_context_hint: "Terminal oder IDE fokussieren, um Repo-Begriffe zu laden",
     last_dictation: "Letztes Diktat",
     copy: "Kopieren",
+    copied: "Kopiert",
     no_dictations_yet: "Noch keine Diktate vorhanden.",
     pairing_title: "Android-Kopplung",
     pairing_subtitle: "Kabelloses ADB-Debugging & USB-Audiobrücke ohne Android-App",
@@ -721,6 +726,7 @@ static FR: Strings = Strings {
     git_context_hint: "Focalisez un terminal ou un IDE pour charger les termes du dépôt",
     last_dictation: "Dernière dictée",
     copy: "Copier",
+    copied: "Copié",
     no_dictations_yet: "Aucune dictée enregistrée.",
     pairing_title: "Association Android",
     pairing_subtitle: "Débogage sans fil ADB et audio USB sans application Android",
@@ -853,6 +859,7 @@ static ZH: Strings = Strings {
     git_context_hint: "切换到终端或 IDE 以加载代码仓库术语",
     last_dictation: "最近一次听写",
     copy: "复制",
+    copied: "已复制",
     no_dictations_yet: "暂无听写记录。",
     pairing_title: "Android 配对",
     pairing_subtitle: "无需手机 App 的 ADB 无线调试与 USB 音频桥接",
@@ -989,6 +996,7 @@ mod tests {
                 ("parakeet_no_api_key_note", s.parakeet_no_api_key_note),
                 ("auto_enter_checkbox", s.auto_enter_checkbox),
                 ("saved", s.saved),
+                ("copied", s.copied),
             ];
             for (name, val) in parakeet_fields {
                 assert!(!val.is_empty(), "empty {name} for {lang:?}");

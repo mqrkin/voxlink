@@ -1476,3 +1476,173 @@ fn offscreen_wgpu_renders_ru_and_zh_settings_cleanly() {
         let _ = fs::remove_dir_all(&out_dir);
     }
 }
+
+#[test]
+fn real_user_stress_load_six_locales_history_pairing_and_settings_fit_860px() {
+    use voxlink::adb::{AdbDevice, MdnsKind, MdnsService, TransportKind};
+    use voxlink::config::{PasteMode, UiLang};
+    use voxlink::history::HistoryEntry;
+
+    let mut failures = Vec::new();
+
+    for lang in UiLang::ALL {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            // 1. History under real-user stress: 25 long multi-script items, long repo/branch tags,
+            //    AND active search query so the localized Clear button is rendered.
+            {
+                let ctx = egui::Context::default();
+                let mut state = GuiState::demo_fixture(theme);
+                state.tab = GuiTab::History;
+                state.ui_lang = lang;
+                state.config.ui_language = lang;
+                state.history_query = "daemon".to_string();
+                state.history = (1..=25)
+                    .map(|i| HistoryEntry {
+                        id: i,
+                        created_at: 1_798_000_000_000 + i * 60_000,
+                        text: format!(
+                            "Длинная реальная диктовка #{i} с проверкой daemon.rs, CancellationToken и переполнением строк в истории на узком окне."
+                        ),
+                        language: "ru".to_string(),
+                        provider: if i % 2 == 0 { "parakeet" } else { "groq" }.to_string(),
+                        model: "whisper-large-v3-turbo".to_string(),
+                        duration_ms: 21_400,
+                        latency_ms: 516,
+                        git_repo: Some("very-long-repository-name-example".to_string()),
+                        git_branch: Some("feat/very-long-branch-name-stress-test".to_string()),
+                    })
+                    .collect();
+
+                let mut max_right = 0.0_f32;
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(860.0, 560.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+                    max_right = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| {
+                            let r = cs.shape.visual_bounding_rect();
+                            r.is_finite().then_some(r.right())
+                        })
+                        .fold(0.0_f32, f32::max);
+                    out.textures_delta.clear();
+                }
+                if max_right > 860.5 {
+                    failures.push(format!(
+                        "History-stress/{lang:?}/{theme:?}: right={max_right:.1}"
+                    ));
+                }
+            }
+
+            // 2. Pairing under stress: 4 ADB devices + 4 long mDNS services.
+            {
+                let ctx = egui::Context::default();
+                let mut state = GuiState::demo_fixture(theme);
+                state.tab = GuiTab::Pairing;
+                state.ui_lang = lang;
+                state.config.ui_language = lang;
+                state.adb_devices = (0..4)
+                    .map(|i| AdbDevice {
+                        serial: format!("adb-deadbeef-{i}._adb-tls-connect._tcp"),
+                        transport: if i == 0 {
+                            TransportKind::Usb
+                        } else {
+                            TransportKind::Wifi
+                        },
+                        model: Some(format!("Android_Test_Device_Long_Model_{i}")),
+                    })
+                    .collect();
+                state.mdns_services = (0..4)
+                    .map(|i| MdnsService {
+                        name: format!("studio-long-mdns-service-identifier-{i}"),
+                        kind: if i % 2 == 0 {
+                            MdnsKind::Connect
+                        } else {
+                            MdnsKind::Pairing
+                        },
+                        endpoint: format!("192.0.2.{}:4123{i}", 10 + i),
+                    })
+                    .collect();
+
+                let mut max_right = 0.0_f32;
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(860.0, 560.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+                    max_right = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| {
+                            let r = cs.shape.visual_bounding_rect();
+                            r.is_finite().then_some(r.right())
+                        })
+                        .fold(0.0_f32, f32::max);
+                    out.textures_delta.clear();
+                }
+                if max_right > 860.5 {
+                    failures.push(format!(
+                        "Pairing-stress/{lang:?}/{theme:?}: right={max_right:.1}"
+                    ));
+                }
+            }
+
+            // 3. Settings under edge states: dirty/saved inline status, ClipboardOnly + auto_enter,
+            //    capturing hotkey + invalid key name.
+            {
+                let ctx = egui::Context::default();
+                let mut state = GuiState::demo_fixture(theme);
+                state.tab = GuiTab::Settings;
+                state.ui_lang = lang;
+                state.config.ui_language = lang;
+                state.config.paste_mode = PasteMode::ClipboardOnly;
+                state.config.auto_enter = true;
+                state.config.hotkey_key = "not_a_valid_key".to_string();
+                state.capturing_hotkey = true;
+                state.mark_settings_saved();
+
+                let mut max_right = 0.0_f32;
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(860.0, 560.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+                    max_right = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| {
+                            let r = cs.shape.visual_bounding_rect();
+                            r.is_finite().then_some(r.right())
+                        })
+                        .fold(0.0_f32, f32::max);
+                    out.textures_delta.clear();
+                }
+                if max_right > 860.5 {
+                    failures.push(format!(
+                        "Settings-stress/{lang:?}/{theme:?}: right={max_right:.1}"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Real-user stress 860px overflow detected:\n{}",
+        failures.join("\n")
+    );
+}

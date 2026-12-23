@@ -139,6 +139,7 @@ pub struct GuiState {
     pub settings_dirty: bool,
     pub settings_dirty_at: Option<Instant>,
     pub settings_saved_at: Option<Instant>,
+    pub copied_feedback: Option<(String, Instant)>,
     pub keybind_compositor: KeybindCompositor,
     pub banner: Option<BannerMessage>,
     pub pending_actions: Vec<GuiAction>,
@@ -206,6 +207,7 @@ impl GuiState {
             settings_dirty: false,
             settings_dirty_at: None,
             settings_saved_at: None,
+            copied_feedback: None,
             keybind_compositor: KeybindCompositor::Niri,
             banner: None,
             pending_actions: Vec::new(),
@@ -261,6 +263,28 @@ impl GuiState {
 
     pub fn switch_tab(&mut self, next: GuiTab) {
         self.tab = next;
+    }
+
+    pub fn mark_copied(&mut self, key: impl Into<String>) {
+        self.copied_feedback = Some((key.into(), Instant::now()));
+    }
+
+    fn is_copied_active(&mut self, ctx: &egui::Context, key: &str) -> bool {
+        const COPIED_HOLD_SECS: f32 = 1.6;
+        if let Some((cur_key, at)) = self.copied_feedback.as_ref() {
+            let elapsed = at.elapsed().as_secs_f32();
+            if elapsed >= COPIED_HOLD_SECS {
+                self.copied_feedback = None;
+                return false;
+            }
+            if cur_key == key {
+                ctx.request_repaint_after(Duration::from_secs_f32(
+                    (COPIED_HOLD_SECS - elapsed).max(0.05),
+                ));
+                return true;
+            }
+        }
+        false
     }
 
     pub fn toggle_theme(&mut self) {
@@ -1098,15 +1122,14 @@ fn render_dashboard_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut
             chip(ui, palette, state.status.provider.as_str());
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let copied = state.is_copied_active(ui.ctx(), "last_dictation");
+                let lbl = if copied { t.copied } else { t.copy };
                 if let Some(text) = state.status.last_text.clone()
-                    && icon_outline_button(ui, palette, IconKind::Copy, t.copy).clicked()
+                    && icon_outline_button(ui, palette, IconKind::Copy, lbl).clicked()
                 {
                     ui.ctx().copy_text(text.clone());
                     state.pending_actions.push(GuiAction::CopyText(text));
-                    state.banner = Some(BannerMessage {
-                        tone: BadgeTone::Success,
-                        text: format!("{}: OK", t.copy),
-                    });
+                    state.mark_copied("last_dictation");
                 }
             });
         });
@@ -1244,7 +1267,7 @@ fn render_pairing_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut G
                                             .color(palette.fg),
                                         );
                                         ui.label(
-                                            RichText::new(&dev.serial)
+                                            RichText::new(truncate_ui_text(&dev.serial, 28))
                                                 .monospace()
                                                 .size(11.5)
                                                 .color(palette.muted_fg),
@@ -1280,13 +1303,13 @@ fn render_pairing_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut G
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.label(
-                                            RichText::new(&svc.name)
+                                            RichText::new(truncate_ui_text(&svc.name, 26))
                                                 .size(12.5)
                                                 .strong()
                                                 .color(palette.fg),
                                         );
                                         ui.label(
-                                            RichText::new(&svc.endpoint)
+                                            RichText::new(truncate_ui_text(&svc.endpoint, 28))
                                                 .monospace()
                                                 .size(11.5)
                                                 .color(palette.muted_fg),
@@ -1427,13 +1450,17 @@ fn render_history_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut G
     ui.add_space(12.0);
 
     ui.horizontal(|ui| {
-        let search_w = (ui.available_width()
-            - if state.history_query.is_empty() {
-                0.0
-            } else {
-                72.0
-            })
-        .max(200.0);
+        let clear_w = if state.history_query.is_empty() {
+            0.0
+        } else {
+            let g = ui.painter().layout_no_wrap(
+                t.clear.to_string(),
+                egui::FontId::proportional(13.0),
+                palette.fg,
+            );
+            (g.size().x + 22.0).max(32.0) + ui.spacing().item_spacing.x
+        };
+        let search_w = (ui.available_width() - clear_w).max(160.0);
         ui.add_sized(
             [search_w, 34.0],
             TextEdit::singleline(&mut state.history_query).hint_text(t.search_history_hint),
@@ -1469,11 +1496,11 @@ fn render_history_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut G
                         .color(palette.muted_fg),
                 );
                 if let Some(repo) = entry.git_repo.as_deref() {
-                    let tag = match entry.git_branch.as_deref() {
+                    let raw_tag = match entry.git_branch.as_deref() {
                         Some(b) => format!("{repo} · {b}"),
                         None => repo.to_string(),
                     };
-                    chip(ui, palette, &tag);
+                    chip(ui, palette, &truncate_ui_text(&raw_tag, 28));
                 }
                 status_badge(
                     ui,
@@ -1491,15 +1518,15 @@ fn render_history_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut G
                             .pending_actions
                             .push(GuiAction::DeleteHistory { id: entry.id });
                     }
-                    if icon_outline_button(ui, palette, IconKind::Copy, t.copy).clicked() {
+                    let copy_key = format!("hist_{}", entry.id);
+                    let copied = state.is_copied_active(ui.ctx(), &copy_key);
+                    let copy_lbl = if copied { t.copied } else { t.copy };
+                    if icon_outline_button(ui, palette, IconKind::Copy, copy_lbl).clicked() {
                         ui.ctx().copy_text(entry.text.clone());
                         state
                             .pending_actions
                             .push(GuiAction::CopyText(entry.text.clone()));
-                        state.banner = Some(BannerMessage {
-                            tone: BadgeTone::Success,
-                            text: format!("{} #{}: OK", t.copy, entry.id),
-                        });
+                        state.mark_copied(copy_key);
                     }
                 });
             });
@@ -1890,13 +1917,13 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let snippet = state.keybind_compositor.snippet().to_string();
-                if icon_outline_button(ui, palette, IconKind::Copy, t.copy_snippet).clicked() {
+                let copy_key = format!("snippet_{}", state.keybind_compositor.label());
+                let copied = state.is_copied_active(ui.ctx(), &copy_key);
+                let copy_lbl = if copied { t.copied } else { t.copy_snippet };
+                if icon_outline_button(ui, palette, IconKind::Copy, copy_lbl).clicked() {
                     ui.ctx().copy_text(snippet.clone());
                     state.pending_actions.push(GuiAction::CopyText(snippet));
-                    state.banner = Some(BannerMessage {
-                        tone: BadgeTone::Success,
-                        text: format!("{}: {}", t.copy_snippet, state.keybind_compositor.label()),
-                    });
+                    state.mark_copied(copy_key);
                 }
             });
         });
@@ -2062,8 +2089,8 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
             });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 let key_valid = hotkey::parse_key_code(&state.config.hotkey_key).is_some();
                 if ui
                     .add_sized(
@@ -2460,6 +2487,16 @@ fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     (year, m as u32, d as u32)
+}
+
+fn truncate_ui_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1;
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{prefix}…")
 }
 
 #[cfg(test)]
