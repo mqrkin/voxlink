@@ -61,6 +61,7 @@ fn config_save_sets_0700_parent_and_0600_file_atomically() {
         language: "ru".to_string(),
         custom_glossary: vec!["PipeWire".into(), "Niri".into()],
         paste_mode: PasteMode::Terminal,
+        auto_enter: true,
         theme: ThemeMode::Dark,
         max_record_secs: 180,
         virtual_mic_name: "voxlink_mic".to_string(),

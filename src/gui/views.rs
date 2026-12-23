@@ -1660,6 +1660,21 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         }
                     });
 
+                    ui.add_space(6.0);
+                    let can_auto_enter = state.config.paste_mode != PasteMode::ClipboardOnly;
+                    if ui
+                        .add_enabled(
+                            can_auto_enter,
+                            egui::Checkbox::new(
+                                &mut state.config.auto_enter,
+                                t.auto_enter_checkbox,
+                            ),
+                        )
+                        .changed()
+                    {
+                        state.settings_dirty = true;
+                    }
+
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(

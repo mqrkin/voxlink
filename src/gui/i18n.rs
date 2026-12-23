@@ -116,6 +116,7 @@ pub struct Strings {
     pub paste_terminal: &'static str,
     pub paste_gui: &'static str,
     pub paste_clipboard: &'static str,
+    pub auto_enter_checkbox: &'static str,
     pub max_recording_duration: &'static str,
     pub custom_glossary: &'static str,
 
@@ -252,6 +253,7 @@ static EN: Strings = Strings {
     paste_terminal: "Terminal",
     paste_gui: "GUI",
     paste_clipboard: "Clipboard",
+    auto_enter_checkbox: "Press Enter automatically after pasting",
     max_recording_duration: "Max recording duration",
     custom_glossary: "Custom Whisper Glossary (comma-separated)",
     hotkey_card_title: "Global Hotkey & Trigger Mode",
@@ -382,6 +384,7 @@ static RU: Strings = Strings {
     paste_terminal: "Терминал",
     paste_gui: "GUI",
     paste_clipboard: "Буфер",
+    auto_enter_checkbox: "Нажимать Enter автоматически после вставки",
     max_recording_duration: "Макс. длительность записи",
     custom_glossary: "Свой словарь для Whisper (через запятую)",
     hotkey_card_title: "Глобальный хоткей и режим записи",
@@ -512,6 +515,7 @@ static ES: Strings = Strings {
     paste_terminal: "Terminal",
     paste_gui: "GUI",
     paste_clipboard: "Portapapeles",
+    auto_enter_checkbox: "Pulsar Enter automáticamente al pegar",
     max_recording_duration: "Duración máxima de grabación",
     custom_glossary: "Glosario Whisper (separado por comas)",
     hotkey_card_title: "Atajo global y modo de disparo",
@@ -642,6 +646,7 @@ static DE: Strings = Strings {
     paste_terminal: "Terminal",
     paste_gui: "GUI",
     paste_clipboard: "Zwischenablage",
+    auto_enter_checkbox: "Nach dem Einfügen automatisch Enter drücken",
     max_recording_duration: "Max. Aufnahmedauer",
     custom_glossary: "Eigenes Whisper-Glossar (kommagetrennt)",
     hotkey_card_title: "Globaler Hotkey & Auslösemodus",
@@ -772,6 +777,7 @@ static FR: Strings = Strings {
     paste_terminal: "Terminal",
     paste_gui: "GUI",
     paste_clipboard: "Presse-papiers",
+    auto_enter_checkbox: "Appuyer sur Entrée après le collage",
     max_recording_duration: "Durée max. d'enregistrement",
     custom_glossary: "Glossaire Whisper (séparé par des virgules)",
     hotkey_card_title: "Raccourci global et mode de déclenchement",
@@ -902,6 +908,7 @@ static ZH: Strings = Strings {
     paste_terminal: "终端",
     paste_gui: "图形应用",
     paste_clipboard: "仅剪贴板",
+    auto_enter_checkbox: "粘贴后自动按回车发送",
     max_recording_duration: "最长录音时长",
     custom_glossary: "自定义 Whisper 词表（逗号分隔）",
     hotkey_card_title: "全局快捷键与触发模式",
@@ -973,6 +980,7 @@ mod tests {
                     s.parakeet_zh_unsupported_hint,
                 ),
                 ("parakeet_no_api_key_note", s.parakeet_no_api_key_note),
+                ("auto_enter_checkbox", s.auto_enter_checkbox),
             ];
             for (name, val) in parakeet_fields {
                 assert!(!val.is_empty(), "empty {name} for {lang:?}");

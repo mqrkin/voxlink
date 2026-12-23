@@ -155,6 +155,15 @@ pub trait DaemonBackend: Send + Sync {
 
     fn inject_text(&self, text: &str, shortcut: PasteShortcut) -> Result<(), VoxError>;
 
+    fn inject_text_with_options(
+        &self,
+        text: &str,
+        shortcut: PasteShortcut,
+        _auto_enter: bool,
+    ) -> Result<(), VoxError> {
+        self.inject_text(text, shortcut)
+    }
+
     fn start_mic<'a>(
         &'a self,
         cfg: &'a Config,
@@ -357,6 +366,15 @@ impl DaemonBackend for RealDaemonBackend {
 
     fn inject_text(&self, text: &str, shortcut: PasteShortcut) -> Result<(), VoxError> {
         inject::inject_text(text, shortcut)
+    }
+
+    fn inject_text_with_options(
+        &self,
+        text: &str,
+        shortcut: PasteShortcut,
+        auto_enter: bool,
+    ) -> Result<(), VoxError> {
+        inject::inject_text_with_options(text, shortcut, auto_enter)
     }
 
     fn start_mic<'a>(
@@ -1668,11 +1686,13 @@ async fn run_dictation_session(
         &focused_win.app_id
     };
     let shortcut = inject::classify_paste_shortcut(paste_app_id, cfg.paste_mode);
+    let auto_enter = cfg.auto_enter;
     let text_to_paste = stt_res.text.clone();
     let backend_inject = Arc::clone(&shared.backend);
-    let inject_res =
-        tokio::task::spawn_blocking(move || backend_inject.inject_text(&text_to_paste, shortcut))
-            .await;
+    let inject_res = tokio::task::spawn_blocking(move || {
+        backend_inject.inject_text_with_options(&text_to_paste, shortcut, auto_enter)
+    })
+    .await;
 
     match inject_res {
         Ok(Ok(())) => {}

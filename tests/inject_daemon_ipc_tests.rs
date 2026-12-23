@@ -313,6 +313,104 @@ fn inject_text_with_tools_verifies_clipboard_wtype_ydotool_fallback_and_errors()
     }
 }
 
+#[test]
+fn inject_text_auto_enter_sends_return_for_wtype_ydotool_and_skips_clipboard_only() {
+    use voxlink::inject::inject_text_with_tools_and_options;
+
+    struct StubDir(PathBuf);
+    impl Drop for StubDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let id = DAEMON_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("voxlink-enter-stubs-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create stub dir");
+    let _guard = StubDir(dir.clone());
+
+    let shell_quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let write_stub = |name: &str, body: String| -> String {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        path.display().to_string()
+    };
+
+    let clip_log = dir.join("clip.txt");
+    let wtype_log = dir.join("wtype.calls");
+    let ydotool_log = dir.join("ydotool.calls");
+
+    let wl_copy_bin = write_stub("wl-copy", format!("cat > {}", shell_quote(&clip_log)));
+    let wtype_bin = write_stub(
+        "wtype",
+        format!("printf '%s\\n' \"$*\" >> {}", shell_quote(&wtype_log)),
+    );
+    let ydotool_bin = write_stub(
+        "ydotool",
+        format!("printf '%s\\n' \"$*\" >> {}", shell_quote(&ydotool_log)),
+    );
+
+    // 1. wtype + auto_enter=true -> pastes then sends Return
+    inject_text_with_tools_and_options(
+        "run cargo test",
+        PasteShortcut::CtrlShiftV,
+        true,
+        &wl_copy_bin,
+        &wtype_bin,
+        &ydotool_bin,
+    )
+    .expect("wtype paste + auto_enter must succeed");
+    let wtype_calls: Vec<String> = fs::read_to_string(&wtype_log)
+        .expect("read wtype log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        wtype_calls,
+        vec!["-M ctrl -M shift -k v -m shift -m ctrl", "-k Return"]
+    );
+    assert!(!ydotool_log.exists());
+
+    // 2. ydotool fallback + auto_enter=true -> pastes then sends KEY_ENTER (28)
+    let _ = fs::remove_file(&wtype_log);
+    inject_text_with_tools_and_options(
+        "ship it",
+        PasteShortcut::CtrlV,
+        true,
+        &wl_copy_bin,
+        "voxlink-no-wtype",
+        &ydotool_bin,
+    )
+    .expect("ydotool paste + auto_enter must succeed");
+    let ydo_calls: Vec<String> = fs::read_to_string(&ydotool_log)
+        .expect("read ydotool log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(ydo_calls, vec!["key 29:1 47:1 47:0 29:0", "key 28:1 28:0"]);
+
+    // 3. ClipboardOnly + auto_enter=true -> never sends Return
+    let _ = fs::remove_file(&wtype_log);
+    let _ = fs::remove_file(&ydotool_log);
+    inject_text_with_tools_and_options(
+        "clip only",
+        PasteShortcut::ClipboardOnly,
+        true,
+        &wl_copy_bin,
+        &wtype_bin,
+        &ydotool_bin,
+    )
+    .expect("clipboard only with auto_enter must succeed");
+    assert_eq!(
+        fs::read_to_string(&clip_log).expect("read clip"),
+        "clip only"
+    );
+    assert!(!wtype_log.exists());
+    assert!(!ydotool_log.exists());
+}
+
 // --- Phase 2 Task 7: Daemon IPC, Concurrency-Race & CLI Tests ---
 
 use std::fs;

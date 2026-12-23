@@ -11,6 +11,7 @@ use crate::error::VoxError;
 const COMPOSITOR_TIMEOUT: Duration = Duration::from_millis(1500);
 const PASTE_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const CLIPBOARD_SETTLE_DELAY: Duration = Duration::from_millis(30);
+const ENTER_SETTLE_DELAY: Duration = Duration::from_millis(60);
 const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -223,12 +224,31 @@ fn is_terminal_app_id(app_id: &str) -> bool {
 }
 
 pub fn inject_text(text: &str, shortcut: PasteShortcut) -> Result<(), VoxError> {
-    inject_text_with_tools(text, shortcut, "wl-copy", "wtype", "ydotool")
+    inject_text_with_options(text, shortcut, false)
+}
+
+pub fn inject_text_with_options(
+    text: &str,
+    shortcut: PasteShortcut,
+    auto_enter: bool,
+) -> Result<(), VoxError> {
+    inject_text_with_tools_and_options(text, shortcut, auto_enter, "wl-copy", "wtype", "ydotool")
 }
 
 pub fn inject_text_with_tools(
     text: &str,
     shortcut: PasteShortcut,
+    wl_copy_bin: &str,
+    wtype_bin: &str,
+    ydotool_bin: &str,
+) -> Result<(), VoxError> {
+    inject_text_with_tools_and_options(text, shortcut, false, wl_copy_bin, wtype_bin, ydotool_bin)
+}
+
+pub fn inject_text_with_tools_and_options(
+    text: &str,
+    shortcut: PasteShortcut,
+    auto_enter: bool,
     wl_copy_bin: &str,
     wtype_bin: &str,
     ydotool_bin: &str,
@@ -253,8 +273,8 @@ pub fn inject_text_with_tools(
         PasteShortcut::ClipboardOnly => return Ok(()),
     };
 
-    match run_paste_tool(wtype_bin, wtype_args, PASTE_CMD_TIMEOUT) {
-        Ok(()) => Ok(()),
+    let used_ydotool = match run_paste_tool(wtype_bin, wtype_args, PASTE_CMD_TIMEOUT) {
+        Ok(()) => false,
         Err(PasteToolError::NotFound) => {
             let ydotool_args: &[&str] = match shortcut {
                 PasteShortcut::CtrlShiftV => {
@@ -263,15 +283,37 @@ pub fn inject_text_with_tools(
                 PasteShortcut::CtrlV => &["key", "29:1", "47:1", "47:0", "29:0"],
                 PasteShortcut::ClipboardOnly => return Ok(()),
             };
-            run_paste_tool(ydotool_bin, ydotool_args, PASTE_CMD_TIMEOUT).map_err(|err| match err {
-                PasteToolError::NotFound => VoxError::Inject(
-                    "neither wtype nor ydotool found in PATH; copied text to clipboard".to_string(),
-                ),
-                PasteToolError::Failed(msg) => VoxError::Inject(msg),
-            })
+            run_paste_tool(ydotool_bin, ydotool_args, PASTE_CMD_TIMEOUT).map_err(
+                |err| match err {
+                    PasteToolError::NotFound => VoxError::Inject(
+                        "neither wtype nor ydotool found in PATH; copied text to clipboard"
+                            .to_string(),
+                    ),
+                    PasteToolError::Failed(msg) => VoxError::Inject(msg),
+                },
+            )?;
+            true
         }
-        Err(PasteToolError::Failed(msg)) => Err(VoxError::Inject(msg)),
+        Err(PasteToolError::Failed(msg)) => return Err(VoxError::Inject(msg)),
+    };
+
+    if auto_enter {
+        // Brief settle delay so target app finishes processing clipboard paste before Return.
+        std::thread::sleep(ENTER_SETTLE_DELAY);
+        let enter_res = if used_ydotool {
+            run_paste_tool(ydotool_bin, &["key", "28:1", "28:0"], PASTE_CMD_TIMEOUT)
+        } else {
+            run_paste_tool(wtype_bin, &["-k", "Return"], PASTE_CMD_TIMEOUT)
+        };
+        enter_res.map_err(|err| match err {
+            PasteToolError::NotFound => {
+                VoxError::Inject("paste tool missing when sending Enter".to_string())
+            }
+            PasteToolError::Failed(msg) => VoxError::Inject(msg),
+        })?;
     }
+
+    Ok(())
 }
 
 enum PasteToolError {

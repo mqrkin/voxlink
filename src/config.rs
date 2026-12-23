@@ -145,6 +145,7 @@ pub struct Config {
     pub language: String,
     pub custom_glossary: Vec<String>,
     pub paste_mode: PasteMode,
+    pub auto_enter: bool,
     pub theme: ThemeMode,
     pub ui_language: UiLang,
     pub max_record_secs: u64,
@@ -167,6 +168,7 @@ impl Default for Config {
             language: "en".to_string(),
             custom_glossary: Vec::new(),
             paste_mode: PasteMode::Auto,
+            auto_enter: false,
             theme: ThemeMode::Dark,
             ui_language: UiLang::En,
             max_record_secs: 300,
@@ -191,6 +193,7 @@ impl fmt::Debug for Config {
             .field("language", &self.language)
             .field("custom_glossary", &self.custom_glossary)
             .field("paste_mode", &self.paste_mode)
+            .field("auto_enter", &self.auto_enter)
             .field("theme", &self.theme)
             .field("ui_language", &self.ui_language)
             .field("max_record_secs", &self.max_record_secs)
