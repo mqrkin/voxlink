@@ -530,7 +530,11 @@ impl DaemonBackend for FakeBackend {
         ))
     }
 
-    fn prepare_upload(&self, wav_path: &Path) -> Result<UploadAudio, VoxError> {
+    fn prepare_upload(
+        &self,
+        wav_path: &Path,
+        _provider: SttProvider,
+    ) -> Result<UploadAudio, VoxError> {
         Ok(UploadAudio {
             path: wav_path.to_path_buf(),
             mime: "audio/wav",

@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::SttProvider;
 use crate::error::VoxError;
 
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
@@ -18,6 +19,15 @@ pub const CHANNELS: u16 = 1;
 pub const RMS_WINDOW_SAMPLES: usize = 800; // 50 ms at 16 kHz -> 20 Hz updates
 pub const MIN_UPLOAD_WAV_BYTES: u64 = 8_000;
 pub const DEFAULT_COMPRESS_THRESHOLD_BYTES: u64 = 500_000;
+
+/// Returns the WAV compression threshold for a given STT provider.
+/// Local `whisper-server` runs over loopback and rejects Opus `.ogg` unless started with `--convert`.
+pub fn upload_compress_threshold_for(provider: SttProvider) -> u64 {
+    match provider {
+        SttProvider::Local => u64::MAX,
+        SttProvider::Groq | SttProvider::OpenAi => DEFAULT_COMPRESS_THRESHOLD_BYTES,
+    }
+}
 
 const SILENCE_DBFS: f32 = -96.0;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);

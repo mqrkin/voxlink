@@ -4,7 +4,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use voxlink::adb;
-use voxlink::audio::{self, DEFAULT_COMPRESS_THRESHOLD_BYTES};
+use voxlink::audio;
 use voxlink::cli::{Cli, Command, HistoryCmd, MicCmd};
 use voxlink::config::Config;
 use voxlink::daemon::{self, DaemonOptions};
@@ -275,7 +275,10 @@ async fn run() -> Result<(), VoxError> {
         }
 
         Command::TestAudio { path } => {
-            let upload = audio::prepare_upload_audio(&path, DEFAULT_COMPRESS_THRESHOLD_BYTES)?;
+            let upload = audio::prepare_upload_audio(
+                &path,
+                audio::upload_compress_threshold_for(cfg.provider),
+            )?;
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let ctx = git_context::extract_git_context(
                 &cwd,

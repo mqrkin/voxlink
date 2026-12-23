@@ -382,6 +382,16 @@ fn prepare_upload_audio_rejects_short_keeps_small_and_compresses_large_wav() {
         !ogg_path.exists(),
         "temp compressed ogg must be cleaned up on Drop"
     );
+
+    // 4. Local whisper-server provider bypasses Opus compression and keeps raw WAV even > 500 KB
+    let local_threshold =
+        voxlink::audio::upload_compress_threshold_for(voxlink::config::SttProvider::Local);
+    assert_eq!(local_threshold, u64::MAX);
+    let local_upload =
+        voxlink::audio::prepare_upload_audio(&large_wav, local_threshold).expect("local wav");
+    assert_eq!(local_upload.mime, "audio/wav");
+    assert!(!local_upload.cleanup_temp);
+    assert_eq!(local_upload.path, large_wav);
 }
 
 #[test]

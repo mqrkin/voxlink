@@ -14,9 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::adb;
-use crate::audio::{
-    self, DEFAULT_COMPRESS_THRESHOLD_BYTES, RecordedClip, RecordingHandle, UploadAudio,
-};
+use crate::audio::{self, RecordedClip, RecordingHandle, UploadAudio};
 use crate::config::{Config, SttProvider};
 use crate::error::VoxError;
 use crate::git_context::{self, DEFAULT_PROMPT_MAX_CHARS, GitContext};
@@ -139,7 +137,11 @@ pub trait DaemonBackend: Send + Sync {
         rms_tx: Option<watch::Sender<f32>>,
     ) -> Result<RecordingSession, VoxError>;
 
-    fn prepare_upload(&self, wav_path: &Path) -> Result<UploadAudio, VoxError>;
+    fn prepare_upload(
+        &self,
+        wav_path: &Path,
+        provider: SttProvider,
+    ) -> Result<UploadAudio, VoxError>;
 
     fn transcribe<'a>(
         &'a self,
@@ -285,8 +287,12 @@ impl DaemonBackend for RealDaemonBackend {
         Ok(RecordingSession::from_handle(handle))
     }
 
-    fn prepare_upload(&self, wav_path: &Path) -> Result<UploadAudio, VoxError> {
-        audio::prepare_upload_audio(wav_path, DEFAULT_COMPRESS_THRESHOLD_BYTES)
+    fn prepare_upload(
+        &self,
+        wav_path: &Path,
+        provider: SttProvider,
+    ) -> Result<UploadAudio, VoxError> {
+        audio::prepare_upload_audio(wav_path, audio::upload_compress_threshold_for(provider))
     }
 
     fn transcribe<'a>(
@@ -1293,30 +1299,33 @@ async fn run_dictation_session(
         }
     }
 
-    // 4. Prepare audio upload (rejects too-short clips, optional Opus compression).
+    // 4. Prepare audio upload (rejects too-short clips, optional Opus compression for cloud STT).
     let backend_prep = Arc::clone(&shared.backend);
     let wav_for_prep = clip.wav_path.clone();
-    let upload =
-        match tokio::task::spawn_blocking(move || backend_prep.prepare_upload(&wav_for_prep)).await
-        {
-            Ok(Ok(up)) => up,
-            Ok(Err(VoxError::RecordingTooShort)) => {
-                finish_session_idle(
-                    &shared,
-                    session_id,
-                    Some(("info", "Too short", "Recording too short")),
-                );
-                return;
-            }
-            Ok(Err(err)) => {
-                finish_session_with_error(&shared, session_id, "Audio error", &err.to_string());
-                return;
-            }
-            Err(err) => {
-                finish_session_with_error(&shared, session_id, "Audio error", &err.to_string());
-                return;
-            }
-        };
+    let provider_for_prep = cfg.provider;
+    let upload = match tokio::task::spawn_blocking(move || {
+        backend_prep.prepare_upload(&wav_for_prep, provider_for_prep)
+    })
+    .await
+    {
+        Ok(Ok(up)) => up,
+        Ok(Err(VoxError::RecordingTooShort)) => {
+            finish_session_idle(
+                &shared,
+                session_id,
+                Some(("info", "Too short", "Recording too short")),
+            );
+            return;
+        }
+        Ok(Err(err)) => {
+            finish_session_with_error(&shared, session_id, "Audio error", &err.to_string());
+            return;
+        }
+        Err(err) => {
+            finish_session_with_error(&shared, session_id, "Audio error", &err.to_string());
+            return;
+        }
+    };
 
     if !is_session_active(&shared, session_id, &cancel) {
         return;
