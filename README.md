@@ -1,6 +1,12 @@
-# VoxLink
+<p align="center">
+  <img src="assets/voxlink.svg" alt="VoxLink Logo" width="84" height="84" />
+</p>
 
-Turn any Android phone into a wireless Linux PipeWire microphone (zero Android app, screen off) + offline Parakeet / cloud Whisper git-aware voice dictation — single Rust binary + lightweight `egui` GUI.
+<h1 align="center">VoxLink</h1>
+
+<p align="center">
+  Turn any Android phone into a wireless Linux PipeWire microphone (zero Android app, screen off) + offline Parakeet / cloud Whisper git-aware voice dictation — single Rust binary + lightweight <code>egui</code> GUI.
+</p>
 
 <p align="center">
   <img src="docs/assets/dashboard-dark.png" alt="VoxLink Dashboard (Dark)" width="49%" />
