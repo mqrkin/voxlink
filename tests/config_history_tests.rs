@@ -305,14 +305,14 @@ fn cli_parses_valid_commands_and_rejects_unknown() {
     let cancel = Cli::try_parse_from(["voxlink", "cancel"]).expect("parse cancel");
     assert_eq!(cancel.command, Command::Cancel);
 
-    let pair = Cli::try_parse_from(["voxlink", "mic", "pair", "192.168.1.14:36131", "005976"])
+    let pair = Cli::try_parse_from(["voxlink", "mic", "pair", "192.0.2.42:37123", "123456"])
         .expect("parse mic pair");
     assert_eq!(
         pair.command,
         Command::Mic {
             cmd: MicCmd::Pair {
-                endpoint: "192.168.1.14:36131".to_string(),
-                code: "005976".to_string(),
+                endpoint: "192.0.2.42:37123".to_string(),
+                code: "123456".to_string(),
             }
         }
     );

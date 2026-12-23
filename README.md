@@ -1,6 +1,11 @@
 # VoxLink
 
-Turn any Android phone into a wireless Linux PipeWire microphone (zero Android app, screen off) + 400 ms git-aware voice dictation for coding agents — single Rust binary + lightweight `egui` GUI.
+Turn any Android phone into a wireless Linux PipeWire microphone (zero Android app, screen off) + offline Parakeet / cloud Whisper git-aware voice dictation — single Rust binary + lightweight `egui` GUI.
+
+<p align="center">
+  <img src="docs/assets/dashboard-dark.png" alt="VoxLink Dashboard (Dark)" width="49%" />
+  <img src="docs/assets/settings-dark.png" alt="VoxLink Settings (Dark)" width="49%" />
+</p>
 
 > **Platform scope:** VoxLink targets Linux desktops running **PipeWire** and **Wayland** (with X11 fallback for the GUI). macOS and Windows native audio drivers are out of scope for v0.1.
 

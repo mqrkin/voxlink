@@ -11,10 +11,12 @@ use crate::config::{Config, HotkeyMode, PasteMode, SttProvider, ThemeMode, UiLan
 use crate::daemon::{DaemonStateKind, DaemonStatus};
 use crate::git_context::GitContext;
 use crate::gui::i18n::{self, Strings};
+use crate::gui::motion;
 use crate::gui::theme::{self, Palette};
 use crate::gui::widgets::{
-    BadgeTone, IconKind, chip, destructive_button, ghost_button, icon_outline_button,
-    key_value_row, outline_button, paint_icon, paint_qr_code, primary_button, section_header,
+    BadgeTone, IconKind, animated_progress_bar, chip, destructive_button, ghost_button,
+    icon_outline_button, inline_save_status, key_value_row, option_button, outline_button,
+    paint_gliding_sidebar_indicator, paint_icon, paint_qr_code, primary_button, section_header,
     shadcn_card, sidebar_nav_item, status_badge, waveform_meter,
 };
 use crate::history::HistoryEntry;
@@ -108,6 +110,8 @@ pub enum GuiAction {
 pub struct GuiState {
     pub tab: GuiTab,
     pub theme: ThemeMode,
+    pub theme_from: ThemeMode,
+    pub theme_transition_at: Option<Instant>,
     pub ui_lang: UiLang,
     pub daemon_online: bool,
     pub status: DaemonStatus,
@@ -133,6 +137,8 @@ pub struct GuiState {
     pub reveal_api_key: bool,
     pub capturing_hotkey: bool,
     pub settings_dirty: bool,
+    pub settings_dirty_at: Option<Instant>,
+    pub settings_saved_at: Option<Instant>,
     pub keybind_compositor: KeybindCompositor,
     pub banner: Option<BannerMessage>,
     pub pending_actions: Vec<GuiAction>,
@@ -152,6 +158,8 @@ impl GuiState {
         Self {
             tab: GuiTab::Dashboard,
             theme,
+            theme_from: theme,
+            theme_transition_at: None,
             ui_lang,
             daemon_online: false,
             status: DaemonStatus {
@@ -196,6 +204,8 @@ impl GuiState {
             reveal_api_key: false,
             capturing_hotkey: false,
             settings_dirty: false,
+            settings_dirty_at: None,
+            settings_saved_at: None,
             keybind_compositor: KeybindCompositor::Niri,
             banner: None,
             pending_actions: Vec::new(),
@@ -232,6 +242,53 @@ impl GuiState {
         self.qr_service = service;
         self.qr_password = password;
         self.qr_payload = payload;
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+        self.settings_saved_at = None;
+        if self.settings_dirty_at.is_none() {
+            self.settings_dirty_at = Some(Instant::now());
+        }
+    }
+
+    pub fn mark_settings_saved(&mut self) {
+        if !self.settings_dirty {
+            self.settings_dirty_at = None;
+            self.settings_saved_at = Some(Instant::now());
+        }
+    }
+
+    pub fn switch_tab(&mut self, next: GuiTab) {
+        self.tab = next;
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme_from = self.theme;
+        self.theme = if matches!(self.theme, ThemeMode::Light) {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.theme_transition_at = Some(Instant::now());
+        self.pending_actions.push(GuiAction::ToggleTheme);
+    }
+
+    fn resolve_palette(&mut self, ctx: &egui::Context) -> Palette {
+        let target = Palette::for_mode(self.theme);
+        if let Some(started) = self.theme_transition_at {
+            let raw = motion::progress_since(ctx, started, 0.22);
+            if raw >= 1.0 {
+                self.theme_transition_at = None;
+                self.theme_from = self.theme;
+                target
+            } else {
+                let eased = motion::ease_out_cubic(raw);
+                Palette::lerp(Palette::for_mode(self.theme_from), target, eased)
+            }
+        } else {
+            target
+        }
     }
 
     pub fn sync_draft_into_config(&mut self) {
@@ -299,8 +356,8 @@ impl GuiState {
             mic: MicStatus {
                 active: true,
                 source_name: "voxlink_mic".to_string(),
-                device_serial: Some("192.168.1.42:37841".to_string()),
-                device_model: Some("Nothing_A059".to_string()),
+                device_serial: Some("192.0.2.42:37841".to_string()),
+                device_model: Some("Pixel_8".to_string()),
                 transport: Some(TransportKind::Wifi),
                 scrcpy_pid: Some(48210),
                 fallback_hardware_source: Some("alsa_input.pci-0000_00_1f.3.analog-stereo".to_string()),
@@ -348,24 +405,24 @@ impl GuiState {
         };
 
         state.adb_devices = vec![AdbDevice {
-            serial: "192.168.1.42:37841".to_string(),
+            serial: "192.0.2.42:37841".to_string(),
             transport: TransportKind::Wifi,
-            model: Some("Nothing_A059".to_string()),
+            model: Some("Pixel_8".to_string()),
         }];
         state.mdns_services = vec![
             MdnsService {
-                name: "adb-A059-x7k2p1".to_string(),
+                name: "adb-pixel8-x7k2p1".to_string(),
                 kind: MdnsKind::Connect,
-                endpoint: "192.168.1.42:37841".to_string(),
+                endpoint: "192.0.2.42:37841".to_string(),
             },
             MdnsService {
-                name: "adb-A059-pair".to_string(),
+                name: "adb-pixel8-pair".to_string(),
                 kind: MdnsKind::Pairing,
-                endpoint: "192.168.1.42:41907".to_string(),
+                endpoint: "192.0.2.42:41907".to_string(),
             },
         ];
 
-        state.pair_endpoint = "192.168.1.42:41907".to_string();
+        state.pair_endpoint = "192.0.2.42:41907".to_string();
         state.pair_code = "482915".to_string();
         state.qr_service = "studio-voxlink-a4c91e".to_string();
         state.qr_password = "7b3e90f2".to_string();
@@ -432,7 +489,8 @@ impl GuiState {
 
 pub fn render_main_ui(ui: &mut Ui, state: &mut GuiState) {
     let ctx = ui.ctx().clone();
-    let palette = theme::apply_theme(&ctx, state.theme);
+    let palette = state.resolve_palette(&ctx);
+    theme::apply_palette(&ctx, palette);
     if state.ui_lang == UiLang::Zh {
         let _ = theme::ensure_cjk_font_loaded(&ctx);
     }
@@ -455,43 +513,65 @@ pub fn render_main_ui(ui: &mut Ui, state: &mut GuiState) {
             render_sidebar(ui, &palette, t, state);
         });
 
-    let central_frame = Frame::new()
-        .fill(palette.bg)
-        .inner_margin(Margin::symmetric(24, 20));
+    let central_frame = Frame::new().fill(palette.bg).inner_margin(Margin::ZERO);
 
     CentralPanel::default().frame(central_frame).show(ui, |ui| {
-        if !state.daemon_online {
-            render_inline_banner(
-                ui,
-                &palette,
-                BadgeTone::Warning,
-                t.daemon_offline_banner,
-                false,
-            );
-            ui.add_space(10.0);
+        let has_top_banner = !state.daemon_online || state.banner.is_some();
+        if has_top_banner {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 24,
+                    right: 24,
+                    top: 16,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    if !state.daemon_online {
+                        render_inline_banner(
+                            ui,
+                            &palette,
+                            BadgeTone::Warning,
+                            t.daemon_offline_banner,
+                            false,
+                        );
+                        ui.add_space(10.0);
+                    }
+
+                    if let Some(banner) = state.banner.clone() {
+                        if render_inline_banner(ui, &palette, banner.tone, &banner.text, true) {
+                            state.banner = None;
+                        }
+                        ui.add_space(10.0);
+                    }
+                });
         }
 
-        if let Some(banner) = state.banner.clone() {
-            if render_inline_banner(ui, &palette, banner.tone, &banner.text, true) {
-                state.banner = None;
-            }
-            ui.add_space(10.0);
-        }
-
+        let content_top = if has_top_banner { 10 } else { 20 };
         ScrollArea::vertical()
+            .id_salt(("voxlink_tab_scroll", state.tab as u8))
             .auto_shrink([false, false])
-            .show(ui, |ui| match state.tab {
-                GuiTab::Dashboard => render_dashboard_tab(ui, &palette, t, state),
-                GuiTab::Pairing => render_pairing_tab(ui, &palette, t, state),
-                GuiTab::History => render_history_tab(ui, &palette, t, state),
-                GuiTab::Settings => render_settings_tab(ui, &palette, t, state),
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: content_top,
+                        bottom: 20,
+                    })
+                    .show(ui, |ui| match state.tab {
+                        GuiTab::Dashboard => render_dashboard_tab(ui, &palette, t, state),
+                        GuiTab::Pairing => render_pairing_tab(ui, &palette, t, state),
+                        GuiTab::History => render_history_tab(ui, &palette, t, state),
+                        GuiTab::Settings => render_settings_tab(ui, &palette, t, state),
+                    });
             });
     });
 }
 
 pub fn render_hud_ui(ui: &mut Ui, state: &mut GuiState) {
     let ctx = ui.ctx().clone();
-    let palette = theme::apply_theme(&ctx, state.theme);
+    let palette = state.resolve_palette(&ctx);
+    theme::apply_palette(&ctx, palette);
     if state.ui_lang == UiLang::Zh {
         let _ = theme::ensure_cjk_font_loaded(&ctx);
     }
@@ -525,9 +605,20 @@ pub fn render_hud_ui(ui: &mut Ui, state: &mut GuiState) {
                 ),
             };
 
-            let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            if state.status.state == DaemonStateKind::Recording {
+                let phase = (ui.ctx().input(|i| i.time) as f32 * 3.4).sin() * 0.5 + 0.5;
+                let ring_r = 4.5 + phase * 3.2;
+                let ring_alpha = ((1.0 - phase) * 110.0).round().clamp(0.0, 255.0) as u8;
+                ui.painter().circle_filled(
+                    dot_rect.center(),
+                    ring_r,
+                    Palette::tint(dot_color, ring_alpha),
+                );
+                ui.ctx().request_repaint();
+            }
             ui.painter()
-                .circle_filled(dot_rect.center(), 4.5, dot_color);
+                .circle_filled(dot_rect.center(), 4.2, dot_color);
 
             ui.allocate_ui_with_layout(vec2(44.0, 34.0), Layout::top_down(Align::LEFT), |ui| {
                 ui.add_space(3.0);
@@ -624,51 +715,69 @@ fn render_sidebar(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut GuiSt
         );
         ui.add_space(2.0);
 
-        if sidebar_nav_item(
+        let nav_bg_slot = ui.painter().add(egui::Shape::Noop);
+        let mut active_nav_rect = None;
+
+        let (dash_resp, dash_rect) = sidebar_nav_item(
             ui,
             palette,
             IconKind::Mic,
             t.nav_dashboard,
             state.tab == GuiTab::Dashboard,
-        )
-        .clicked()
-        {
-            state.tab = GuiTab::Dashboard;
+        );
+        if state.tab == GuiTab::Dashboard {
+            active_nav_rect = Some(dash_rect);
         }
-        if sidebar_nav_item(
+        if dash_resp.clicked() {
+            state.switch_tab(GuiTab::Dashboard);
+        }
+
+        let (pair_resp, pair_rect) = sidebar_nav_item(
             ui,
             palette,
             IconKind::Phone,
             t.nav_pairing,
             state.tab == GuiTab::Pairing,
-        )
-        .clicked()
-        {
-            state.tab = GuiTab::Pairing;
+        );
+        if state.tab == GuiTab::Pairing {
+            active_nav_rect = Some(pair_rect);
+        }
+        if pair_resp.clicked() {
+            state.switch_tab(GuiTab::Pairing);
             state.pending_actions.push(GuiAction::RefreshAdb);
         }
-        if sidebar_nav_item(
+
+        let (hist_resp, hist_rect) = sidebar_nav_item(
             ui,
             palette,
             IconKind::History,
             t.nav_history,
             state.tab == GuiTab::History,
-        )
-        .clicked()
-        {
-            state.tab = GuiTab::History;
+        );
+        if state.tab == GuiTab::History {
+            active_nav_rect = Some(hist_rect);
+        }
+        if hist_resp.clicked() {
+            state.switch_tab(GuiTab::History);
             state.pending_actions.push(GuiAction::RefreshHistory);
         }
-        if sidebar_nav_item(
+
+        let (set_resp, set_rect) = sidebar_nav_item(
             ui,
             palette,
             IconKind::Settings,
             t.nav_settings,
             state.tab == GuiTab::Settings,
-        )
-        .clicked()
-        {
-            state.tab = GuiTab::Settings;
+        );
+        if state.tab == GuiTab::Settings {
+            active_nav_rect = Some(set_rect);
+        }
+        if set_resp.clicked() {
+            state.switch_tab(GuiTab::Settings);
+        }
+
+        if let Some(target_rect) = active_nav_rect {
+            paint_gliding_sidebar_indicator(ui, palette, nav_bg_slot, target_rect);
         }
     });
 
@@ -683,12 +792,7 @@ fn render_sidebar(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut GuiSt
             (IconKind::Moon, t.switch_to_dark)
         };
         if icon_outline_button(ui, palette, icon, label).clicked() {
-            state.theme = if palette.is_dark {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            };
-            state.pending_actions.push(GuiAction::ToggleTheme);
+            state.toggle_theme();
         }
     });
 }
@@ -884,7 +988,7 @@ fn render_dashboard_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut
                         }
 
                         if outline_button(ui, palette, t.pair_phone).clicked() {
-                            state.tab = GuiTab::Pairing;
+                            state.switch_tab(GuiTab::Pairing);
                             state.pending_actions.push(GuiAction::RefreshAdb);
                         }
                     });
@@ -1411,14 +1515,64 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
     ui.horizontal(|ui| {
         section_header(ui, palette, t.settings_title, t.settings_subtitle);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 10.0;
             if primary_button(ui, palette, t.save).clicked() {
                 state.sync_draft_into_config();
                 state.settings_dirty = false;
+                state.settings_dirty_at = None;
                 state.pending_actions.push(GuiAction::SaveConfig);
             }
             if state.settings_dirty {
-                status_badge(ui, palette, t.unsaved, BadgeTone::Warning);
+                let raw = state
+                    .settings_dirty_at
+                    .map(|started| motion::progress_since(ui.ctx(), started, 0.16))
+                    .unwrap_or(1.0);
+                let eased = motion::ease_out_cubic(raw);
+                inline_save_status(
+                    ui,
+                    palette,
+                    t.unsaved,
+                    BadgeTone::Warning,
+                    eased,
+                    (1.0 - eased) * 4.0,
+                    None,
+                );
+            } else if let Some(saved_at) = state.settings_saved_at {
+                const TOTAL_SECS: f32 = 2.8;
+                const FADE_IN_SECS: f32 = 0.18;
+                const CHECK_END_SECS: f32 = 0.28;
+                const FADE_OUT_START: f32 = 2.35;
+                let elapsed = saved_at.elapsed().as_secs_f32();
+                if elapsed >= TOTAL_SECS {
+                    state.settings_saved_at = None;
+                } else {
+                    if elapsed < CHECK_END_SECS || elapsed >= FADE_OUT_START {
+                        ui.ctx().request_repaint();
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_secs_f32(
+                            (FADE_OUT_START - elapsed).max(0.016),
+                        ));
+                    }
+                    let fade_in = motion::ease_out_cubic((elapsed / FADE_IN_SECS).clamp(0.0, 1.0));
+                    let fade_out = if elapsed > FADE_OUT_START {
+                        1.0 - motion::ease_out_cubic(
+                            ((elapsed - FADE_OUT_START) / (TOTAL_SECS - FADE_OUT_START))
+                                .clamp(0.0, 1.0),
+                        )
+                    } else {
+                        1.0
+                    };
+                    let check_p = motion::ease_out_cubic(((elapsed - 0.02) / 0.26).clamp(0.0, 1.0));
+                    inline_save_status(
+                        ui,
+                        palette,
+                        t.saved,
+                        BadgeTone::Success,
+                        fade_in * fade_out,
+                        (1.0 - fade_in) * 5.0,
+                        Some(check_p),
+                    );
+                }
             }
         });
     });
@@ -1440,11 +1594,8 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
             for lang in UiLang::ALL {
                 let selected = state.ui_lang == lang;
                 let btn_label = ui_lang_button_label(lang, state.ui_lang);
-                let resp = if selected {
-                    primary_button(ui, palette, btn_label)
-                } else {
-                    outline_button(ui, palette, btn_label)
-                };
+                let resp =
+                    option_button(ui, palette, ("ui_lang", lang.code()), btn_label, selected);
                 if resp.clicked() && !selected {
                     state.ui_lang = lang;
                     state.config.ui_language = lang;
@@ -1491,16 +1642,18 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                             (SttProvider::Parakeet, t.parakeet_offline),
                         ] {
                             let selected = state.config.provider == prov;
-                            let resp = if selected {
-                                primary_button(ui, palette, label)
-                            } else {
-                                outline_button(ui, palette, label)
-                            };
+                            let resp = option_button(
+                                ui,
+                                palette,
+                                ("provider", prov.as_str()),
+                                label,
+                                selected,
+                            );
                             if resp.clicked() && !selected {
                                 state.config.provider = prov;
                                 state.config.model = prov.default_model().to_string();
                                 state.confirm_delete_model = false;
-                                state.settings_dirty = true;
+                                state.mark_settings_dirty();
                             }
                         }
                     });
@@ -1517,8 +1670,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                                 egui::FontId::proportional(13.0),
                                 palette.fg,
                             );
-                            let toggle_btn_w =
-                                toggle_galley.size().x + ui.spacing().button_padding.x * 2.0 + 4.0;
+                            let toggle_btn_w = (toggle_galley.size().x + 22.0).max(32.0);
                             let field_w =
                                 (ui.available_width() - toggle_btn_w - ui.spacing().item_spacing.x)
                                     .max(100.0);
@@ -1529,7 +1681,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                                     .hint_text(t.api_key_hint),
                             );
                             if resp.changed() {
-                                state.settings_dirty = true;
+                                state.mark_settings_dirty();
                             }
                             if outline_button(ui, palette, toggle_lbl).clicked() {
                                 state.reveal_api_key = !state.reveal_api_key;
@@ -1550,7 +1702,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                             )
                             .changed()
                         {
-                            state.settings_dirty = true;
+                            state.mark_settings_dirty();
                         }
 
                         ui.add_space(8.0);
@@ -1562,7 +1714,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                             )
                             .changed()
                         {
-                            state.settings_dirty = true;
+                            state.mark_settings_dirty();
                         }
                     }
 
@@ -1591,14 +1743,11 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         ] {
                             let selected =
                                 cur_lang == code || (code == "auto" && cur_lang.is_empty());
-                            let resp = if selected {
-                                primary_button(ui, palette, label)
-                            } else {
-                                outline_button(ui, palette, label)
-                            };
+                            let resp =
+                                option_button(ui, palette, ("dict_lang", code), label, selected);
                             if resp.clicked() && !selected {
                                 state.config.language = code.to_string();
-                                state.settings_dirty = true;
+                                state.mark_settings_dirty();
                             }
                         }
                     });
@@ -1611,7 +1760,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         )
                         .changed()
                     {
-                        state.settings_dirty = true;
+                        state.mark_settings_dirty();
                     }
                 });
             },
@@ -1641,21 +1790,21 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for (mode, label) in [
+                        for (idx, (mode, label)) in [
                             (PasteMode::Auto, t.paste_auto),
                             (PasteMode::Terminal, t.paste_terminal),
                             (PasteMode::Gui, t.paste_gui),
                             (PasteMode::ClipboardOnly, t.paste_clipboard),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
                             let selected = state.config.paste_mode == mode;
-                            let resp = if selected {
-                                primary_button(ui, palette, label)
-                            } else {
-                                outline_button(ui, palette, label)
-                            };
+                            let resp =
+                                option_button(ui, palette, ("paste_mode", idx), label, selected);
                             if resp.clicked() && !selected {
                                 state.config.paste_mode = mode;
-                                state.settings_dirty = true;
+                                state.mark_settings_dirty();
                             }
                         }
                     });
@@ -1672,7 +1821,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         )
                         .changed()
                     {
-                        state.settings_dirty = true;
+                        state.mark_settings_dirty();
                     }
 
                     ui.add_space(10.0);
@@ -1698,7 +1847,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         .changed()
                     {
                         state.config.max_record_secs = secs;
-                        state.settings_dirty = true;
+                        state.mark_settings_dirty();
                     }
 
                     ui.add_space(8.0);
@@ -1715,7 +1864,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                         )
                         .changed()
                     {
-                        state.settings_dirty = true;
+                        state.mark_settings_dirty();
                     }
                 });
             },
@@ -1762,11 +1911,8 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                 KeybindCompositor::GnomeKde,
             ] {
                 let selected = state.keybind_compositor == comp;
-                let resp = if selected {
-                    primary_button(ui, palette, comp.label())
-                } else {
-                    outline_button(ui, palette, comp.label())
-                };
+                let resp =
+                    option_button(ui, palette, ("comp", comp.label()), comp.label(), selected);
                 if resp.clicked() {
                     state.keybind_compositor = comp;
                 }
@@ -1826,7 +1972,7 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
             state.capturing_hotkey = false;
             if let Some(key_name) = result {
                 state.config.hotkey_key = key_name;
-                state.settings_dirty = true;
+                state.mark_settings_dirty();
             }
         }
     }
@@ -1871,20 +2017,19 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
         );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (mode, label) in [
+            for (idx, (mode, label)) in [
                 (HotkeyMode::Hold, t.mode_hold),
                 (HotkeyMode::Toggle, t.mode_toggle),
                 (HotkeyMode::Disabled, t.mode_off),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let selected = state.config.hotkey_mode == mode;
-                let resp = if selected {
-                    primary_button(ui, palette, label)
-                } else {
-                    outline_button(ui, palette, label)
-                };
+                let resp = option_button(ui, palette, ("hk_mode", idx), label, selected);
                 if resp.clicked() && !selected {
                     state.config.hotkey_mode = mode;
-                    state.settings_dirty = true;
+                    state.mark_settings_dirty();
                 }
             }
         });
@@ -1906,15 +2051,12 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                         *label
                     };
                     let selected = cur_norm == *id || cur_norm == format!("key_{id}");
-                    let resp = if selected {
-                        primary_button(ui, palette, display_label)
-                    } else {
-                        outline_button(ui, palette, display_label)
-                    };
+                    let resp =
+                        option_button(ui, palette, ("hk_preset", *id), display_label, selected);
                     if resp.clicked() && !selected {
                         state.config.hotkey_key = (*id).to_string();
                         state.capturing_hotkey = false;
-                        state.settings_dirty = true;
+                        state.mark_settings_dirty();
                     }
                 }
             });
@@ -1931,7 +2073,7 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                     )
                     .changed()
                 {
-                    state.settings_dirty = true;
+                    state.mark_settings_dirty();
                 }
 
                 let cap_label = if state.capturing_hotkey {
@@ -1990,7 +2132,7 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                     .changed()
                 {
                     state.config.hold_threshold_ms = ms;
-                    state.settings_dirty = true;
+                    state.mark_settings_dirty();
                 }
 
                 ui.add_space(4.0);
@@ -2001,7 +2143,7 @@ fn render_hotkey_settings_card(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                     )
                     .changed()
                 {
-                    state.settings_dirty = true;
+                    state.mark_settings_dirty();
                 }
             } else {
                 ui.add_space(6.0);
@@ -2197,12 +2339,7 @@ fn render_parakeet_model_panel(ui: &mut Ui, palette: &Palette, t: &Strings, stat
                 } else {
                     total_mb
                 };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(ui.available_width())
-                        .desired_height(8.0)
-                        .fill(palette.amber),
-                );
+                animated_progress_bar(ui, palette, "parakeet_dl", fraction, palette.amber);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -2466,5 +2603,37 @@ mod tests {
             });
             assert!(shapes > 10);
         }
+    }
+
+    #[test]
+    fn mid_save_dirty_edit_prevents_stale_saved_confirmation_from_clobbering_unsaved_state() {
+        let mut state = GuiState::new(Config::default());
+        state.mark_settings_dirty();
+        assert!(state.settings_dirty);
+        assert!(state.settings_saved_at.is_none());
+
+        // Simulate Save clicked -> worker in flight -> user edits another field before reply.
+        state.settings_dirty = false;
+        state.mark_settings_dirty();
+        state.mark_settings_saved();
+
+        assert!(
+            state.settings_dirty,
+            "dirty state must stay true when edited during save"
+        );
+        assert!(
+            state.settings_saved_at.is_none(),
+            "stale SettingsSaved reply must not show Saved indicator over unsaved edits"
+        );
+
+        // Once clean save completes without intervening edits, Saved indicator appears.
+        state.settings_dirty = false;
+        state.mark_settings_saved();
+        assert!(state.settings_saved_at.is_some());
+
+        // Editing again immediately clears Saved indicator and restores Unsaved.
+        state.mark_settings_dirty();
+        assert!(state.settings_dirty);
+        assert!(state.settings_saved_at.is_none());
     }
 }

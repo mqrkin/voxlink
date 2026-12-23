@@ -23,11 +23,11 @@ fn adb_devices_parser_prioritizes_usb_and_ignores_offline_unauthorized() {
 * daemon not running; starting now at tcp:5037
 * daemon started successfully
 List of devices attached
-192.168.1.14:41235     device product:Pong model:A059 device:Pong transport_id:4
+192.0.2.42:41235       device product:Shiba model:Pixel_8 device:Shiba transport_id:4
 adb-deadbeef-123._adb-tls-connect._tcp device model:Pixel_9 transport_id:5
-192.168.1.14:5555      offline transport_id:6
+192.0.2.42:5555        offline transport_id:6
 R5CX0123456            unauthorized usb:1-2 transport_id:7
-00123456789ABCDEF      device usb:1-3 product:Pong model:A059 device:Pong transport_id:8
+00123456789ABCDEF      device usb:1-3 product:Shiba model:Pixel_8 device:Shiba transport_id:8
 "#;
 
     let devs = parse_adb_devices(raw);
@@ -36,12 +36,12 @@ R5CX0123456            unauthorized usb:1-2 transport_id:7
     // USB device must come first
     assert_eq!(devs[0].serial, "00123456789ABCDEF");
     assert_eq!(devs[0].transport, TransportKind::Usb);
-    assert_eq!(devs[0].model.as_deref(), Some("A059"));
+    assert_eq!(devs[0].model.as_deref(), Some("Pixel_8"));
 
     // Wi-Fi devices follow in order
-    assert_eq!(devs[1].serial, "192.168.1.14:41235");
+    assert_eq!(devs[1].serial, "192.0.2.42:41235");
     assert_eq!(devs[1].transport, TransportKind::Wifi);
-    assert_eq!(devs[1].model.as_deref(), Some("A059"));
+    assert_eq!(devs[1].model.as_deref(), Some("Pixel_8"));
 
     assert_eq!(devs[2].serial, "adb-deadbeef-123._adb-tls-connect._tcp");
     assert_eq!(devs[2].transport, TransportKind::Wifi);
@@ -52,22 +52,22 @@ R5CX0123456            unauthorized usb:1-2 transport_id:7
 fn adb_mdns_parser_extracts_and_deduplicates_connect_and_pairing() {
     let raw = r#"
 List of discovered mdns services
-adb-001-a	_adb-tls-connect._tcp	192.168.1.14:41235
-adb-001-b	_adb-tls-connect._tcp	192.168.1.14:41235
-adb-002-a	_adb-tls-connect._tcp.	192.168.1.14:45001
-studio-pair1	_adb-tls-pairing._tcp	192.168.1.14:36131
-studio-pair2	_adb-tls-pairing._tcp	192.168.1.14:36131
-other-svc	_http._tcp	192.168.1.14:8080
+adb-001-a	_adb-tls-connect._tcp	192.0.2.42:41235
+adb-001-b	_adb-tls-connect._tcp	192.0.2.42:41235
+adb-002-a	_adb-tls-connect._tcp.	192.0.2.42:45001
+studio-pair1	_adb-tls-pairing._tcp	192.0.2.42:37123
+studio-pair2	_adb-tls-pairing._tcp	192.0.2.42:37123
+other-svc	_http._tcp	192.0.2.42:8080
 "#;
 
     let svcs = parse_mdns_services(raw);
     assert_eq!(svcs.len(), 3);
     assert_eq!(svcs[0].kind, MdnsKind::Connect);
-    assert_eq!(svcs[0].endpoint, "192.168.1.14:41235");
+    assert_eq!(svcs[0].endpoint, "192.0.2.42:41235");
     assert_eq!(svcs[1].kind, MdnsKind::Connect);
-    assert_eq!(svcs[1].endpoint, "192.168.1.14:45001");
+    assert_eq!(svcs[1].endpoint, "192.0.2.42:45001");
     assert_eq!(svcs[2].kind, MdnsKind::Pairing);
-    assert_eq!(svcs[2].endpoint, "192.168.1.14:36131");
+    assert_eq!(svcs[2].endpoint, "192.0.2.42:37123");
 }
 
 #[test]

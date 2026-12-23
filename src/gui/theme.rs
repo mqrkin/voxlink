@@ -7,6 +7,7 @@ use egui::epaint::text::{FontData, FontDefinitions, FontFamily};
 use egui::{Color32, CornerRadius, FontId, Margin, Stroke, TextStyle, Vec2, Visuals};
 
 use crate::config::ThemeMode;
+use crate::gui::motion;
 
 const SYSTEM_SANS_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
@@ -100,9 +101,9 @@ impl Palette {
             muted_fg: Color32::from_rgb(0x71, 0x71, 0x7A),
             primary_bg: Color32::from_rgb(0x18, 0x18, 0x1B),
             primary_fg: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-            emerald: Color32::from_rgb(0x05, 0x96, 0x69),
+            emerald: Color32::from_rgb(0x04, 0x78, 0x57),
             rose: Color32::from_rgb(0xE1, 0x1D, 0x48),
-            amber: Color32::from_rgb(0xD9, 0x77, 0x06),
+            amber: Color32::from_rgb(0xB4, 0x53, 0x09),
         }
     }
 
@@ -115,6 +116,32 @@ impl Palette {
 
     pub fn tint(color: Color32, alpha: u8) -> Color32 {
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let x = t.clamp(0.0, 1.0);
+        if x <= 0.0 {
+            return a;
+        }
+        if x >= 1.0 {
+            return b;
+        }
+        Self {
+            is_dark: if x < 0.5 { a.is_dark } else { b.is_dark },
+            bg: motion::lerp_color(a.bg, b.bg, x),
+            sidebar_bg: motion::lerp_color(a.sidebar_bg, b.sidebar_bg, x),
+            card: motion::lerp_color(a.card, b.card, x),
+            muted_bg: motion::lerp_color(a.muted_bg, b.muted_bg, x),
+            hover_bg: motion::lerp_color(a.hover_bg, b.hover_bg, x),
+            border: motion::lerp_color(a.border, b.border, x),
+            fg: motion::lerp_color(a.fg, b.fg, x),
+            muted_fg: motion::lerp_color(a.muted_fg, b.muted_fg, x),
+            primary_bg: motion::lerp_color(a.primary_bg, b.primary_bg, x),
+            primary_fg: motion::lerp_color(a.primary_fg, b.primary_fg, x),
+            emerald: motion::lerp_color(a.emerald, b.emerald, x),
+            rose: motion::lerp_color(a.rose, b.rose, x),
+            amber: motion::lerp_color(a.amber, b.amber, x),
+        }
     }
 }
 
@@ -238,8 +265,13 @@ pub fn ensure_cjk_font_loaded(ctx: &egui::Context) -> bool {
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
-    let _ = register_system_fonts(ctx);
     let p = Palette::for_mode(mode);
+    apply_palette(ctx, p);
+    p
+}
+
+pub fn apply_palette(ctx: &egui::Context, p: Palette) {
+    let _ = register_system_fonts(ctx);
 
     let mut visuals = if p.is_dark {
         Visuals::dark()
@@ -306,6 +338,14 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     style.spacing.indent = 16.0;
     style.spacing.slider_width = 180.0;
     style.spacing.interact_size = Vec2::new(36.0, 28.0);
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 6.0,
+        floating_width: 4.0,
+        bar_outer_margin: 3.0,
+        bar_inner_margin: 4.0,
+        ..egui::style::ScrollStyle::floating()
+    };
     style.text_styles.insert(
         TextStyle::Heading,
         FontId::new(20.0, FontFamily::Proportional),
@@ -327,7 +367,6 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     );
 
     ctx.set_global_style(style);
-    p
 }
 
 fn resolve_cyrillic_sans_path() -> Option<PathBuf> {

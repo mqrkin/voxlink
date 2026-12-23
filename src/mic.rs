@@ -10,8 +10,8 @@ use crate::adb::{self, AdbDevice, TransportKind};
 use crate::error::VoxError;
 
 const SUBPROC_TIMEOUT: Duration = Duration::from_secs(3);
-const ATTACH_TIMEOUT: Duration = Duration::from_secs(4);
-const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
+const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MicStatus {
@@ -287,6 +287,30 @@ impl MicBridge {
         match capture_pw_dump().await {
             Ok(dump) => parse_pw_dump_scrcpy_node(&dump, pid, &self.virtual_mic_name).is_some(),
             Err(_) => false,
+        }
+    }
+
+    /// Low-latency (~4 ms) check used on the hot dictation path via `pw-link -l`
+    /// instead of parsing the full `pw-dump` graph JSON.
+    pub async fn is_streaming_fast(&mut self) -> bool {
+        if self.scrcpy_pid.is_none() {
+            return false;
+        }
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        if !matches!(child.try_wait(), Ok(None)) {
+            self.child = None;
+            self.scrcpy_pid = None;
+            return false;
+        }
+
+        match run_cmd("pw-link", &["-l"], SUBPROC_TIMEOUT).await {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                parse_pw_link_attached(&text, &self.virtual_mic_name)
+            }
+            _ => self.is_streaming().await,
         }
     }
 

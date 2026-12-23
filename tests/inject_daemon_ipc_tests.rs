@@ -893,15 +893,15 @@ async fn daemon_ipc_roundtrip_latency_context_and_history() {
     }
 
     // 3. Complete one dictation -> verify ListHistory & ClearHistory
+    let rec_notified = fake_cfg.rec_started_notify.notified();
+    tokio::pin!(rec_notified);
+    rec_notified.as_mut().enable();
     let _ = send_request(&env.socket_path, IpcRequest::Toggle, Duration::from_secs(1))
         .await
         .expect("toggle start");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg.rec_started_notify.notified(),
-    )
-    .await
-    .expect("recording started");
+    tokio::time::timeout(Duration::from_secs(2), rec_notified)
+        .await
+        .expect("recording started");
     let _ = send_request(&env.socket_path, IpcRequest::Toggle, Duration::from_secs(1))
         .await
         .expect("toggle stop");
@@ -1189,6 +1189,9 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
     wait_for_socket(&env2.socket_path).await;
 
     // 2. Test Cancel during Recording phase
+    let rec_notified = fake_cfg2.rec_started_notify.notified();
+    tokio::pin!(rec_notified);
+    rec_notified.as_mut().enable();
     let _ = send_request(
         &env2.socket_path,
         IpcRequest::Toggle,
@@ -1196,12 +1199,9 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
     )
     .await
     .expect("toggle start rec cancel");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg2.rec_started_notify.notified(),
-    )
-    .await
-    .expect("rec started for recording-cancel");
+    tokio::time::timeout(Duration::from_secs(2), rec_notified)
+        .await
+        .expect("rec started for recording-cancel");
     let cancel_rec = send_request(
         &env2.socket_path,
         IpcRequest::Cancel,
@@ -1217,6 +1217,9 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
     assert_eq!(fake_cfg2.paste_calls.load(Ordering::SeqCst), 0);
 
     // 3. Test Cancel during long Transcribing phase (zero connect delay, 5s STT delay)
+    let rec_notified2 = fake_cfg2.rec_started_notify.notified();
+    tokio::pin!(rec_notified2);
+    rec_notified2.as_mut().enable();
     let _ = send_request(
         &env2.socket_path,
         IpcRequest::Toggle,
@@ -1224,12 +1227,9 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
     )
     .await
     .expect("toggle start");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg2.rec_started_notify.notified(),
-    )
-    .await
-    .expect("rec started");
+    tokio::time::timeout(Duration::from_secs(2), rec_notified2)
+        .await
+        .expect("rec started");
     let _ = send_request(
         &env2.socket_path,
         IpcRequest::Toggle,
@@ -1557,15 +1557,15 @@ async fn daemon_paste_uses_post_recording_focused_window_and_falls_back_when_unk
     wait_for_socket(&env.socket_path).await;
 
     // Session 1: Start in terminal, switch to firefox while recording -> must paste with CtrlV
+    let rec1_notified = fake_cfg.rec_started_notify.notified();
+    tokio::pin!(rec1_notified);
+    rec1_notified.as_mut().enable();
     let _ = send_request(&env.socket_path, IpcRequest::Toggle, Duration::from_secs(1))
         .await
         .expect("toggle start 1");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg.rec_started_notify.notified(),
-    )
-    .await
-    .expect("recording 1 started");
+    tokio::time::timeout(Duration::from_secs(2), rec1_notified)
+        .await
+        .expect("recording 1 started");
 
     *fake_cfg.focused_window.lock().unwrap() = Some(FocusedWindow {
         app_id: "firefox".to_string(),
@@ -1611,15 +1611,17 @@ async fn daemon_paste_uses_post_recording_focused_window_and_falls_back_when_unk
         compositor: CompositorKind::Niri,
     });
 
+    let rec2_notified = fake_cfg.rec_started_notify.notified();
+    tokio::pin!(rec2_notified);
+    rec2_notified.as_mut().enable();
     let _ = send_request(&env.socket_path, IpcRequest::Toggle, Duration::from_secs(1))
         .await
         .expect("toggle start 2");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg.rec_started_notify.notified(),
-    )
-    .await
-    .expect("recording 2 started");
+    tokio::time::timeout(Duration::from_secs(2), rec2_notified)
+        .await
+        .expect("recording 2 started");
+    // Give the parallel background context capture a moment to observe the initial window.
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     *fake_cfg.focused_window.lock().unwrap() = Some(FocusedWindow::default());
 
@@ -1710,15 +1712,15 @@ async fn daemon_socket_directly_in_tmp_keeps_socket_0600_and_uses_private_0700_w
     }
 
     // Trigger recording to verify temp WAV lands in a dedicated 0700 euid-owned work_dir, not /tmp
+    let rec_notified = fake_cfg.rec_started_notify.notified();
+    tokio::pin!(rec_notified);
+    rec_notified.as_mut().enable();
     let _ = send_request(&tmp_socket, IpcRequest::Toggle, Duration::from_secs(1))
         .await
         .expect("toggle start");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg.rec_started_notify.notified(),
-    )
-    .await
-    .expect("recording started");
+    tokio::time::timeout(Duration::from_secs(2), rec_notified)
+        .await
+        .expect("recording started");
     let _ = send_request(&tmp_socket, IpcRequest::Cancel, Duration::from_secs(1))
         .await
         .expect("cancel recording");
@@ -1810,6 +1812,9 @@ async fn daemon_record_start_stop_and_reload_hotkey_config() {
     );
 
     // 2. RecordStart -> wait until Recording -> RecordStop transcribes and pastes cleanly.
+    let rec_notified = fake_cfg.rec_started_notify.notified();
+    tokio::pin!(rec_notified);
+    rec_notified.as_mut().enable();
     let _ = send_request(
         &env.socket_path,
         IpcRequest::RecordStart,
@@ -1817,12 +1822,9 @@ async fn daemon_record_start_stop_and_reload_hotkey_config() {
     )
     .await
     .expect("record start 2");
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fake_cfg.rec_started_notify.notified(),
-    )
-    .await
-    .expect("recording entered");
+    tokio::time::timeout(Duration::from_secs(2), rec_notified)
+        .await
+        .expect("recording entered");
 
     let stop2 = send_request(
         &env.socket_path,

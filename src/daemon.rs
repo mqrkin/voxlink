@@ -198,6 +198,7 @@ pub trait DaemonBackend: Send + Sync {
 
 pub struct RealDaemonBackend {
     bridge: AsyncMutex<Option<MicBridge>>,
+    preroll: Mutex<Option<audio::PreRollTap>>,
     parakeet: Arc<ParakeetEngine>,
 }
 
@@ -205,8 +206,27 @@ impl Default for RealDaemonBackend {
     fn default() -> Self {
         Self {
             bridge: AsyncMutex::new(None),
+            preroll: Mutex::new(None),
             parakeet: Arc::new(ParakeetEngine::default()),
         }
+    }
+}
+
+impl RealDaemonBackend {
+    fn ensure_preroll(&self, source_name: &str) {
+        let mut slot = self.preroll.lock().expect("preroll lock poisoned");
+        let reusable = slot
+            .as_ref()
+            .is_some_and(|tap| tap.source_name() == source_name && tap.is_alive());
+        if reusable {
+            return;
+        }
+        *slot = audio::PreRollTap::start(source_name).ok();
+    }
+
+    fn stop_preroll(&self) {
+        let mut slot = self.preroll.lock().expect("preroll lock poisoned");
+        *slot = None;
     }
 }
 
@@ -274,13 +294,15 @@ impl DaemonBackend for RealDaemonBackend {
             };
 
             if let Some(bridge) = guard.as_mut()
-                && bridge.is_streaming().await
+                && bridge.is_streaming_fast().await
             {
+                self.ensure_preroll(&mic_name);
                 return Ok(mic_name);
             }
 
             // Tear down any stale bridge and unload its VirtualMicHandle before
             // MicBridge::start() so dropping the old bridge never unloads the new mic.
+            self.stop_preroll();
             teardown_bridge(&mut guard).await;
             if cancel.is_cancelled() {
                 return Err(VoxError::Cancelled);
@@ -295,6 +317,7 @@ impl DaemonBackend for RealDaemonBackend {
             match start_res {
                 Ok(bridge) => {
                     *guard = Some(bridge);
+                    self.ensure_preroll(&mic_name);
                     Ok(mic_name)
                 }
                 Err(_) => {
@@ -320,6 +343,17 @@ impl DaemonBackend for RealDaemonBackend {
         max_duration_secs: u64,
         rms_tx: Option<watch::Sender<f32>>,
     ) -> Result<RecordingSession, VoxError> {
+        {
+            let slot = self.preroll.lock().expect("preroll lock poisoned");
+            if let Some(tap) = slot.as_ref()
+                && tap.source_name() == source_name
+                && tap.is_alive()
+                && let Ok(handle) =
+                    tap.start_recording(out_wav.clone(), max_duration_secs, rms_tx.clone())
+            {
+                return Ok(RecordingSession::from_handle(handle));
+            }
+        }
         let handle = audio::start_recording(source_name, out_wav, max_duration_secs, rms_tx)?;
         Ok(RecordingSession::from_handle(handle))
     }
@@ -389,12 +423,15 @@ impl DaemonBackend for RealDaemonBackend {
                 && target.is_none()
                 && existing.is_streaming().await
             {
+                self.ensure_preroll(&mic_name);
                 return Ok(existing.status().await);
             }
+            self.stop_preroll();
             teardown_bridge(&mut guard).await;
             let mut bridge = MicBridge::start(target.as_deref(), &mic_name).await?;
             let status = bridge.status().await;
             *guard = Some(bridge);
+            self.ensure_preroll(&mic_name);
             Ok(status)
         })
     }
@@ -403,6 +440,7 @@ impl DaemonBackend for RealDaemonBackend {
         let mic_name = cfg.virtual_mic_name.clone();
         Box::pin(async move {
             let mut guard = self.bridge.lock().await;
+            self.stop_preroll();
             teardown_bridge(&mut guard).await;
             let fallback = MicBridge::detect_hardware_mic_fallback(Some(&mic_name)).await;
             Ok(MicStatus {
@@ -627,6 +665,38 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
                         }
                     }
                 }
+            }
+        });
+
+        // Proactively warm up the Android virtual mic + pre-roll tap on daemon boot so the
+        // very first dictation starts at 0 ms instead of cold-launching scrcpy on key press.
+        let shared_for_warmup = Arc::clone(&shared);
+        let shutdown_for_warmup = shutdown.clone();
+        tokio::spawn(async move {
+            let cfg = {
+                let inner = shared_for_warmup
+                    .inner
+                    .lock()
+                    .expect("daemon state lock poisoned");
+                inner.config.clone()
+            };
+            if shared_for_warmup
+                .backend
+                .ensure_mic_source(&cfg, shutdown_for_warmup.clone())
+                .await
+                .is_ok()
+                && !shutdown_for_warmup.is_cancelled()
+            {
+                let mic = shared_for_warmup.backend.mic_status(&cfg).await;
+                let st = {
+                    let mut inner = shared_for_warmup
+                        .inner
+                        .lock()
+                        .expect("daemon state lock poisoned");
+                    inner.status.mic = mic;
+                    inner.status.clone()
+                };
+                shared_for_warmup.broadcast_state(st);
             }
         });
     }
@@ -1423,37 +1493,25 @@ async fn run_dictation_session(
     cancel: CancellationToken,
     stop: CancellationToken,
 ) {
-    // 1. Capture focused window & Git-aware coding context off the async executor.
+    // 1. Kick off focused-window + Git-context extraction in parallel so recording never
+    // waits on `niri` / `git` subprocesses before capturing opening syllables.
     let backend_ctx = Arc::clone(&shared.backend);
     let glossary = cfg.custom_glossary.clone();
-    let (focused_win, git_ctx) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return,
-        res = tokio::task::spawn_blocking(move || {
-            let win = backend_ctx.detect_focused_window();
-            let ctx = backend_ctx.extract_context(&win, &glossary);
-            (win, ctx)
-        }) => res.unwrap_or_default(),
-    };
-
-    if !is_session_active(&shared, session_id, &cancel) {
-        return;
-    }
-
-    // Update active repo/branch metadata early so HUD/GUI sees it while connecting.
-    {
-        let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
-        if inner.status.session_id == session_id && !cancel.is_cancelled() {
-            inner.status.active_repo = git_ctx.repo_name.clone();
-            inner.status.active_branch = git_ctx.branch.clone();
-        }
-    }
+    let ctx_task = tokio::task::spawn_blocking(move || {
+        let win = backend_ctx.detect_focused_window();
+        let ctx = backend_ctx.extract_context(&win, &glossary);
+        (win, ctx)
+    });
 
     // 2. Ensure Android virtual mic or hardware mic fallback.
     let source_name = match shared.backend.ensure_mic_source(&cfg, cancel.clone()).await {
         Ok(src) => src,
-        Err(VoxError::Cancelled) => return,
+        Err(VoxError::Cancelled) => {
+            ctx_task.abort();
+            return;
+        }
         Err(err) => {
+            ctx_task.abort();
             finish_session_with_error(
                 &shared,
                 session_id,
@@ -1465,13 +1523,11 @@ async fn run_dictation_session(
     };
 
     if !is_session_active(&shared, session_id, &cancel) {
+        ctx_task.abort();
         return;
     }
 
-    // Refresh cached mic status now that connect succeeded.
-    let updated_mic = shared.backend.mic_status(&cfg).await;
-
-    // 3. Start recording into temp WAV guarded by RAII cleanup.
+    // 3. Start recording immediately (uses 0 ms pre-roll tap when available on voxlink_mic).
     let out_wav = shared
         .work_dir
         .join(format!("rec-{}-{session_id}.wav", std::process::id()));
@@ -1486,6 +1542,7 @@ async fn run_dictation_session(
     ) {
         Ok(s) => s,
         Err(err) => {
+            ctx_task.abort();
             finish_session_with_error(&shared, session_id, "Recording error", &err.to_string());
             return;
         }
@@ -1537,7 +1594,8 @@ async fn run_dictation_session(
         if inner.status.session_id != session_id || cancel.is_cancelled() {
             None
         } else {
-            inner.status.mic = updated_mic;
+            inner.status.mic.source_name = source_name.clone();
+            inner.status.mic.active = source_name == cfg.virtual_mic_name;
             inner.status.state = DaemonStateKind::Recording;
             Some(inner.status.clone())
         }
@@ -1547,6 +1605,7 @@ async fn run_dictation_session(
         shared.broadcast_state(status);
         shared.emit_toast("info", "Listening", &format!("Source: {source_name}"));
     } else {
+        ctx_task.abort();
         stop_bridge.abort();
         rms_forwarder.abort();
         rec_cancel.cancel();
@@ -1554,7 +1613,30 @@ async fn run_dictation_session(
         return;
     }
 
-    // Wait for recording to stop (via second Toggle, max_record_secs cap, or Cancel).
+    // Refresh full mic metadata asynchronously after recording is already running.
+    let shared_for_mic = Arc::clone(&shared);
+    let cfg_for_mic = cfg.clone();
+    let cancel_for_mic = cancel.clone();
+    tokio::spawn(async move {
+        let updated_mic = shared_for_mic.backend.mic_status(&cfg_for_mic).await;
+        let maybe_status = {
+            let mut inner = shared_for_mic
+                .inner
+                .lock()
+                .expect("daemon state lock poisoned");
+            if inner.status.session_id == session_id && !cancel_for_mic.is_cancelled() {
+                inner.status.mic = updated_mic;
+                Some(inner.status.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(st) = maybe_status {
+            shared_for_mic.broadcast_state(st);
+        }
+    });
+
+    // Wait for recording to stop (via second Toggle, RecordStop, max_record_secs cap, or Cancel).
     let clip = match session.wait().await {
         Ok(c) => {
             stop_bridge.abort();
@@ -1562,11 +1644,13 @@ async fn run_dictation_session(
             c
         }
         Err(VoxError::Cancelled) => {
+            ctx_task.abort();
             stop_bridge.abort();
             rms_forwarder.abort();
             return;
         }
         Err(err) => {
+            ctx_task.abort();
             stop_bridge.abort();
             rms_forwarder.abort();
             finish_session_with_error(&shared, session_id, "Recording error", &err.to_string());
@@ -1575,7 +1659,22 @@ async fn run_dictation_session(
     };
 
     if !is_session_active(&shared, session_id, &cancel) {
+        ctx_task.abort();
         return;
+    }
+
+    // Collect parallel Git context (normally already completed while user was speaking).
+    let (focused_win, git_ctx) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        res = ctx_task => res.unwrap_or_default(),
+    };
+    {
+        let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+        if inner.status.session_id == session_id && !cancel.is_cancelled() {
+            inner.status.active_repo = git_ctx.repo_name.clone();
+            inner.status.active_branch = git_ctx.branch.clone();
+        }
     }
 
     // Ensure state is Transcribing (handles auto-cap where user didn't press second Toggle).

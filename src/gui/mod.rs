@@ -1,5 +1,6 @@
 pub mod headless;
 pub mod i18n;
+pub mod motion;
 pub mod theme;
 pub mod views;
 pub mod widgets;
@@ -66,6 +67,7 @@ enum WorkerUpdate {
     },
     DictationDone(HistoryEntry),
     ModelProgress(ModelStatus),
+    SettingsSaved,
     Banner(BannerMessage),
 }
 
@@ -121,6 +123,9 @@ impl GuiIpcClient {
                 }
                 WorkerUpdate::ModelProgress(model) => {
                     state.status.model = model;
+                }
+                WorkerUpdate::SettingsSaved => {
+                    state.mark_settings_saved();
                 }
                 WorkerUpdate::Banner(banner) => {
                     state.banner = Some(banner);
@@ -518,10 +523,7 @@ async fn handle_worker_command(
                 {
                     Ok(IpcResponse::Status(st)) => {
                         send(WorkerUpdate::Status(st));
-                        send(WorkerUpdate::Banner(BannerMessage {
-                            tone: BadgeTone::Success,
-                            text: "Settings saved".to_string(),
-                        }));
+                        send(WorkerUpdate::SettingsSaved);
                     }
                     Ok(IpcResponse::Error { message }) => {
                         send(WorkerUpdate::Banner(BannerMessage {
@@ -530,10 +532,7 @@ async fn handle_worker_command(
                         }));
                     }
                     _ => {
-                        send(WorkerUpdate::Banner(BannerMessage {
-                            tone: BadgeTone::Success,
-                            text: "Settings saved".to_string(),
-                        }));
+                        send(WorkerUpdate::SettingsSaved);
                     }
                 }
             }

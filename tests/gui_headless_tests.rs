@@ -912,12 +912,11 @@ async fn toggle_theme_persists_only_theme_without_committing_unsaved_settings_dr
     assert!(
         poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
             s.status.provider == SttProvider::OpenAi
-                && s.banner
-                    .as_ref()
-                    .is_some_and(|b| b.tone == BadgeTone::Success && b.text.contains("saved"))
+                && s.settings_saved_at.is_some()
+                && s.banner.is_none()
         })
         .await,
-        "expected SaveConfig to reload daemon provider and show Success banner"
+        "expected SaveConfig to reload daemon provider and set inline settings_saved_at without a top banner"
     );
 
     let saved = Config::load(&env.config_path).expect("reload saved config");
