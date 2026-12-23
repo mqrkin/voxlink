@@ -1,0 +1,1116 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
+
+use voxlink::audio::{RecordedClip, UploadAudio};
+use voxlink::config::{Config, SttProvider, ThemeMode};
+use voxlink::daemon::{
+    DaemonBackend, DaemonOptions, DaemonStateKind, RecordingSession, run_daemon,
+};
+use voxlink::error::VoxError;
+use voxlink::git_context::GitContext;
+use voxlink::gui::headless::render_screenshots;
+use voxlink::gui::views::{GuiAction, render_main_ui};
+use voxlink::gui::widgets::BadgeTone;
+use voxlink::gui::{GuiIpcClient, GuiIpcConfig, GuiState, GuiTab};
+use voxlink::history::{HistoryStore, NewEntry};
+use voxlink::inject::{CompositorKind, FocusedWindow, PasteShortcut};
+use voxlink::mic::MicStatus;
+use voxlink::stt::{SttRequest, SttResult};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "voxlink-headless-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn offscreen_wgpu_renders_all_six_pngs_with_real_ui_content() {
+    let env_dir = std::env::var_os("VOXLINK_TEST_SHOT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (out_dir, cleanup) = match env_dir {
+        Some(dir) => {
+            fs::create_dir_all(&dir).expect("create VOXLINK_TEST_SHOT_DIR");
+            (dir, false)
+        }
+        None => (make_temp_dir("shots"), true),
+    };
+    let written = render_screenshots(&out_dir).expect("offscreen render must succeed");
+
+    let expected: &[(&str, u32, u32)] = &[
+        ("dashboard-dark.png", 1120, 720),
+        ("dashboard-light.png", 1120, 720),
+        ("pairing-dark.png", 1120, 720),
+        ("history-dark.png", 1120, 720),
+        ("settings-dark.png", 1120, 720),
+        ("hud-dark.png", 340, 76),
+    ];
+
+    assert_eq!(written.len(), expected.len());
+
+    let mut dark_luma = 0.0_f64;
+    let mut light_luma = 0.0_f64;
+
+    for &(name, exp_w, exp_h) in expected {
+        let path = out_dir.join(name);
+        assert!(path.is_file(), "missing rendered PNG {}", path.display());
+
+        let file = File::open(&path).expect("open rendered png");
+        let decoder = png::Decoder::new(BufReader::new(file));
+        let mut reader = decoder.read_info().expect("decode png header");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("buffer size")];
+        let info = reader.next_frame(&mut buf).expect("decode png pixels");
+
+        assert_eq!(info.width, exp_w, "width mismatch for {name}");
+        assert_eq!(info.height, exp_h, "height mismatch for {name}");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+
+        let bytes = &buf[..info.buffer_size()];
+        let mut unique_rgb: HashSet<(u8, u8, u8)> = HashSet::new();
+        let mut min_luma = 255u8;
+        let mut max_luma = 0u8;
+        let mut sum_luma = 0u64;
+        let mut pixel_count = 0u64;
+
+        for px in bytes.as_chunks::<4>().0 {
+            unique_rgb.insert((px[0], px[1], px[2]));
+            let luma = ((u16::from(px[0]) * 54 + u16::from(px[1]) * 183 + u16::from(px[2]) * 19)
+                >> 8) as u8;
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+            sum_luma += u64::from(luma);
+            pixel_count += 1;
+        }
+
+        assert!(
+            unique_rgb.len() > 50,
+            "{name} has too few distinct colors ({}) — UI may not have rendered",
+            unique_rgb.len()
+        );
+        assert!(
+            max_luma.saturating_sub(min_luma) >= 80,
+            "{name} has near-uniform luminance (min={min_luma}, max={max_luma})"
+        );
+
+        let avg = sum_luma as f64 / pixel_count.max(1) as f64;
+        if name == "dashboard-dark.png" {
+            dark_luma = avg;
+        } else if name == "dashboard-light.png" {
+            light_luma = avg;
+        }
+    }
+
+    assert!(
+        light_luma > dark_luma + 100.0,
+        "expected Light dashboard avg luma ({light_luma:.1}) to be much brighter than Dark ({dark_luma:.1})"
+    );
+
+    if cleanup {
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+}
+
+#[test]
+fn offscreen_render_rejects_unwritable_output_dir_cleanly() {
+    let err = render_screenshots(Path::new("/proc/voxlink-nope"))
+        .expect_err("unwritable /proc directory must return Err");
+    assert!(
+        matches!(err, VoxError::Io(_)),
+        "expected VoxError::Io, got {err:?}"
+    );
+}
+
+#[test]
+fn settings_tab_fits_min_inner_width_860px_without_horizontal_overflow() {
+    let ctx = egui::Context::default();
+    let mut state = GuiState::demo_fixture(ThemeMode::Dark);
+    state.tab = GuiTab::Settings;
+
+    let mut max_shape_right = 0.0_f32;
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(860.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+        max_shape_right = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                let rect = cs.shape.visual_bounding_rect();
+                rect.is_finite().then_some(rect.right())
+            })
+            .fold(0.0_f32, f32::max);
+        out.textures_delta.clear();
+    }
+
+    assert!(
+        max_shape_right <= 860.5,
+        "Settings view overflowed min_inner_size width 860px (right={max_shape_right:.1})"
+    );
+}
+
+#[test]
+fn all_six_locales_and_four_tabs_fit_min_inner_width_860px_without_overflow() {
+    use voxlink::config::UiLang;
+
+    let tabs = [
+        GuiTab::Dashboard,
+        GuiTab::Pairing,
+        GuiTab::History,
+        GuiTab::Settings,
+    ];
+    let mut failures = Vec::new();
+
+    for lang in UiLang::ALL {
+        for tab in tabs {
+            let themes: &[ThemeMode] = if tab == GuiTab::Settings {
+                &[ThemeMode::Dark, ThemeMode::Light]
+            } else {
+                &[ThemeMode::Dark]
+            };
+            for &theme in themes {
+                let ctx = egui::Context::default();
+                let mut state = GuiState::demo_fixture(theme);
+                state.tab = tab;
+                state.ui_lang = lang;
+                state.config.ui_language = lang;
+
+                let mut max_shape_right = 0.0_f32;
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(860.0, 560.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+                    max_shape_right = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| {
+                            let rect = cs.shape.visual_bounding_rect();
+                            rect.is_finite().then_some(rect.right())
+                        })
+                        .fold(0.0_f32, f32::max);
+                    out.textures_delta.clear();
+                }
+
+                if max_shape_right > 860.5 {
+                    failures.push(format!(
+                        "{lang:?}/{tab:?}/{theme:?}: right={max_shape_right:.1} > 860.5"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "860px horizontal overflow detected:\n{}",
+        failures.join("\n")
+    );
+}
+
+// --- Live GUI <-> Daemon IPC Worker Behavioral Tests ---
+
+struct TempGuiEnv {
+    dir: PathBuf,
+    socket_path: PathBuf,
+    config_path: PathBuf,
+    history_path: PathBuf,
+}
+
+impl TempGuiEnv {
+    fn new(label: &str, cfg: &Config) -> Self {
+        let dir = make_temp_dir(label);
+        let socket_path = dir.join("daemon.sock");
+        let config_path = dir.join("config.toml");
+        let history_path = dir.join("history.db");
+        cfg.save(&config_path).expect("save test config");
+        Self {
+            dir,
+            socket_path,
+            config_path,
+            history_path,
+        }
+    }
+
+    fn ipc_config(&self) -> GuiIpcConfig {
+        GuiIpcConfig {
+            socket_path: self.socket_path.clone(),
+            config_path: self.config_path.clone(),
+            history_path: self.history_path.clone(),
+            reconnect_delay: Duration::from_millis(40),
+            initial_adb_scan: false,
+        }
+    }
+}
+
+impl Drop for TempGuiEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Default)]
+struct GuiFakeBackendState {
+    stt_text: String,
+    mic_start_delay: Duration,
+    mic_start_fail: AtomicBool,
+    rec_started: Notify,
+}
+
+struct GuiFakeBackend {
+    inner: Arc<GuiFakeBackendState>,
+}
+
+impl GuiFakeBackend {
+    fn new(inner: Arc<GuiFakeBackendState>) -> Self {
+        Self { inner }
+    }
+}
+
+impl DaemonBackend for GuiFakeBackend {
+    fn detect_focused_window(&self) -> FocusedWindow {
+        FocusedWindow {
+            app_id: "foot".to_string(),
+            title: "voxlink".to_string(),
+            pid: Some(std::process::id()),
+            compositor: CompositorKind::Niri,
+        }
+    }
+
+    fn extract_context(&self, _win: &FocusedWindow, glossary: &[String]) -> GitContext {
+        GitContext {
+            repo_root: Some(PathBuf::from("/tmp/gui-ipc-repo")),
+            repo_name: Some("gui-ipc-repo".to_string()),
+            branch: Some("feat/gui-ipc".to_string()),
+            changed_files: vec!["src/gui/mod.rs".to_string()],
+            symbols: vec!["GuiIpcClient".to_string()],
+            prompt: glossary.join(", "),
+        }
+    }
+
+    fn mic_status<'a>(
+        &'a self,
+        cfg: &'a Config,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MicStatus> + Send + 'a>> {
+        let source_name = cfg.virtual_mic_name.clone();
+        Box::pin(async move {
+            MicStatus {
+                active: true,
+                source_name,
+                device_serial: Some("192.168.1.9:37841".to_string()),
+                device_model: Some("TestPhone".to_string()),
+                transport: None,
+                scrcpy_pid: None,
+                fallback_hardware_source: None,
+            }
+        })
+    }
+
+    fn ensure_mic_source<'a>(
+        &'a self,
+        cfg: &'a Config,
+        _cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, VoxError>> + Send + 'a>>
+    {
+        let source = cfg.virtual_mic_name.clone();
+        Box::pin(async move { Ok(source) })
+    }
+
+    fn start_recording(
+        &self,
+        _source_name: &str,
+        out_wav: PathBuf,
+        _max_duration_secs: u64,
+        rms_tx: Option<watch::Sender<f32>>,
+    ) -> Result<RecordingSession, VoxError> {
+        fs::write(&out_wav, vec![0u8; 8192])?;
+        let stop_token = CancellationToken::new();
+        let cancel_token = CancellationToken::new();
+        let s_tok = stop_token.clone();
+        let c_tok = cancel_token.clone();
+        let wav_clone = out_wav.clone();
+        let rec_started = Arc::clone(&self.inner);
+
+        let handle = tokio::spawn(async move {
+            // Emit live RMS updates while recording so the daemon broadcasts RmsLevel events.
+            if let Some(tx) = rms_tx {
+                let _ = tx.send(0.32);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = tx.send(0.45);
+            }
+            rec_started.rec_started.notify_waiters();
+            tokio::select! {
+                biased;
+                _ = c_tok.cancelled() => {
+                    let _ = fs::remove_file(&wav_clone);
+                    Err(VoxError::Cancelled)
+                }
+                _ = s_tok.cancelled() => {
+                    Ok(RecordedClip {
+                        wav_path: wav_clone,
+                        duration_ms: 350,
+                        byte_len: 8192,
+                        peak_db: -10.5,
+                    })
+                }
+            }
+        });
+
+        Ok(RecordingSession::from_parts(
+            stop_token,
+            cancel_token,
+            handle,
+            out_wav,
+        ))
+    }
+
+    fn prepare_upload(&self, wav_path: &Path) -> Result<UploadAudio, VoxError> {
+        Ok(UploadAudio {
+            path: wav_path.to_path_buf(),
+            mime: "audio/wav",
+            cleanup_temp: false,
+        })
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        _cfg: &'a Config,
+        _req: SttRequest,
+        _cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SttResult, VoxError>> + Send + 'a>>
+    {
+        let text = self.inner.stt_text.clone();
+        Box::pin(async move {
+            Ok(SttResult {
+                text,
+                latency_ms: 215,
+                dropped_as_silence: false,
+                provider_label: "groq".to_string(),
+            })
+        })
+    }
+
+    fn inject_text(&self, _text: &str, _shortcut: PasteShortcut) -> Result<(), VoxError> {
+        Ok(())
+    }
+
+    fn start_mic<'a>(
+        &'a self,
+        cfg: &'a Config,
+        _target: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MicStatus, VoxError>> + Send + 'a>>
+    {
+        let delay = self.inner.mic_start_delay;
+        let fail = self.inner.mic_start_fail.load(Ordering::SeqCst);
+        let source_name = cfg.virtual_mic_name.clone();
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if fail {
+                return Err(VoxError::NoMicrophone);
+            }
+            Ok(MicStatus {
+                active: true,
+                source_name,
+                device_serial: Some("192.168.1.9:37841".to_string()),
+                device_model: Some("TestPhone".to_string()),
+                transport: None,
+                scrcpy_pid: None,
+                fallback_hardware_source: None,
+            })
+        })
+    }
+
+    fn stop_mic<'a>(
+        &'a self,
+        cfg: &'a Config,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MicStatus, VoxError>> + Send + 'a>>
+    {
+        let source_name = cfg.virtual_mic_name.clone();
+        Box::pin(async move {
+            Ok(MicStatus {
+                active: false,
+                source_name,
+                device_serial: None,
+                device_model: None,
+                transport: None,
+                scrcpy_pid: None,
+                fallback_hardware_source: None,
+            })
+        })
+    }
+}
+
+async fn poll_until(
+    ipc: &GuiIpcClient,
+    state: &mut GuiState,
+    timeout: Duration,
+    mut pred: impl FnMut(&GuiState) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        ipc.drain_into(state);
+        if pred(state) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn gui_ipc_worker_offline_reconnect_live_events_history_and_shutdown() {
+    let cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "vox_test_initial_key".to_string(),
+        theme: ThemeMode::Dark,
+        ..Config::default()
+    };
+    let env = TempGuiEnv::new("live-sync", &cfg);
+
+    // Seed one history row in SQLite before daemon starts.
+    let seeded_id = {
+        let store = HistoryStore::open(&env.history_path).expect("open history");
+        store
+            .insert(&NewEntry {
+                text: "seed transcript".to_string(),
+                language: "ru".to_string(),
+                provider: "groq".to_string(),
+                model: "whisper-large-v3-turbo".to_string(),
+                latency_ms: 180,
+                git_repo: Some("gui-ipc-repo".to_string()),
+                git_branch: Some("main".to_string()),
+                duration_ms: 500,
+                created_at: None,
+            })
+            .expect("insert seeded row")
+    };
+
+    let mut state = GuiState::new(cfg.clone());
+    state.daemon_online = true; // Force true to verify initial missing-socket marks offline.
+    let ipc = GuiIpcClient::spawn(env.ipc_config(), egui::Context::default());
+
+    // 1. Negative path: missing socket marks daemon offline & still loads offline SQLite history.
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            !s.daemon_online && s.history.len() == 1 && s.history[0].id == seeded_id
+        })
+        .await,
+        "expected DaemonOffline and offline history fallback on missing socket"
+    );
+
+    // 2. Positive path: bring daemon online -> GUI reconnects and loads Status/Context/History.
+    let fake_state = Arc::new(GuiFakeBackendState {
+        stt_text: "живой тест GUI IPC".to_string(),
+        ..GuiFakeBackendState::default()
+    });
+    let shutdown = CancellationToken::new();
+    let daemon_task = tokio::spawn(run_daemon(
+        DaemonOptions {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
+            notify_enabled: false,
+        },
+        shutdown.clone(),
+    ));
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.daemon_online
+                && s.context.repo_name.as_deref() == Some("gui-ipc-repo")
+                && s.history.len() == 1
+        })
+        .await,
+        "expected GUI IPC worker to reconnect and sync snapshot"
+    );
+
+    // 3. Live Toggle -> StateChanged(Recording) + live RmsLevel events update GuiState.
+    state.pending_actions.push(GuiAction::ToggleDictation);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.status.state == DaemonStateKind::Recording && s.rms_samples.iter().any(|&v| v > 0.1)
+        })
+        .await,
+        "expected live Recording state and non-zero RMS waveform from EventSubscription"
+    );
+
+    // 4. Toggle to stop -> DictationDone event updates last_text, latency, and prepends history.
+    state.pending_actions.push(GuiAction::ToggleDictation);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.status.state == DaemonStateKind::Idle
+                && s.status.last_text.as_deref() == Some("живой тест GUI IPC")
+                && s.status.last_latency_ms == Some(215)
+                && s.history.len() == 2
+        })
+        .await,
+        "expected DictationDone event to update GuiState and history"
+    );
+
+    // 5. Negative path: DeleteHistory for non-existent ID after optimistic removal must emit
+    //    Danger banner and resync UI history from daemon storage.
+    state.history.clear(); // Simulate optimistic UI mutation before error.
+    state.banner = None;
+    state
+        .pending_actions
+        .push(GuiAction::DeleteHistory { id: 999_999 });
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.banner
+                .as_ref()
+                .is_some_and(|b| b.tone == BadgeTone::Danger && b.text.contains("999999"))
+                && s.history.len() == 2
+        })
+        .await,
+        "expected Danger banner and history resync on DeleteHistory error"
+    );
+
+    // 6. Positive path: DeleteHistory (seeded row) then ClearHistory.
+    state
+        .pending_actions
+        .push(GuiAction::DeleteHistory { id: seeded_id });
+    state.pending_actions.push(GuiAction::RefreshHistory);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.history.len() == 1 && s.history[0].text == "живой тест GUI IPC"
+        })
+        .await,
+        "expected DeleteHistory to remove seeded entry"
+    );
+
+    state.pending_actions.push(GuiAction::ClearHistory);
+    state.pending_actions.push(GuiAction::RefreshHistory);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.history.is_empty()
+        })
+        .await,
+        "expected ClearHistory to empty daemon history"
+    );
+
+    // 7. Negative path: Daemon shutdown transitions GUI back to offline.
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            !s.daemon_online
+        })
+        .await,
+        "expected DaemonOffline after daemon shutdown"
+    );
+}
+
+#[tokio::test]
+async fn toggle_theme_persists_only_theme_without_committing_unsaved_settings_draft() {
+    let initial_cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "vox_test_saved_secret_value".to_string(),
+        endpoint_url: None,
+        model: "whisper-large-v3-turbo".to_string(),
+        custom_glossary: vec!["saved_term".to_string()],
+        theme: ThemeMode::Dark,
+        ..Config::default()
+    };
+    let env = TempGuiEnv::new("theme-isolation", &initial_cfg);
+
+    let fake_state = Arc::new(GuiFakeBackendState::default());
+    let shutdown = CancellationToken::new();
+    let daemon_task = tokio::spawn(run_daemon(
+        DaemonOptions {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
+            notify_enabled: false,
+        },
+        shutdown.clone(),
+    ));
+
+    let mut state = GuiState::new(initial_cfg.clone());
+    let ipc = GuiIpcClient::spawn(env.ipc_config(), egui::Context::default());
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| s
+            .daemon_online)
+        .await,
+        "expected daemon online"
+    );
+
+    // User edits Settings draft WITHOUT clicking Save.
+    state.config.provider = SttProvider::OpenAi;
+    state.config.api_key = "sk_unsaved_draft_key".to_string();
+    state.endpoint_input = "https://draft.example.local/v1".to_string();
+    state.glossary_input = "draft_symbol, second_draft".to_string();
+    state.settings_dirty = true;
+    state.banner = None;
+
+    // User clicks sidebar ToggleTheme -> switches Dark to Light.
+    state.theme = ThemeMode::Light;
+    state.pending_actions.push(GuiAction::ToggleTheme);
+    ipc.dispatch_actions(&mut state);
+
+    // Wait for theme to land on disk.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        ipc.drain_into(&mut state);
+        if Config::load(&env.config_path).expect("load cfg").theme == ThemeMode::Light {
+            break;
+        }
+        assert!(Instant::now() < deadline, "theme did not persist to disk");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Verify on-disk config has ONLY `.theme` updated, mode 0600, and NO draft fields committed.
+    let on_disk = Config::load(&env.config_path).expect("reload config");
+    assert_eq!(on_disk.theme, ThemeMode::Light);
+    assert_eq!(on_disk.provider, SttProvider::Groq);
+    assert_eq!(on_disk.api_key, "vox_test_saved_secret_value");
+    assert_eq!(on_disk.endpoint_url, None);
+    assert_eq!(on_disk.custom_glossary, vec!["saved_term".to_string()]);
+    let mode = fs::metadata(&env.config_path)
+        .expect("config metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "config.toml must retain 0600 after PersistTheme"
+    );
+
+    // Verify unsaved draft & dirty state remain intact and no misleading Save banner appeared.
+    assert!(state.settings_dirty);
+    assert_eq!(state.config.api_key, "sk_unsaved_draft_key");
+    assert_eq!(state.status.provider, SttProvider::Groq);
+    assert!(
+        state.banner.is_none(),
+        "ToggleTheme must not emit a misleading 'Saved settings' banner, got {:?}",
+        state.banner
+    );
+
+    // Now user explicitly clicks Save (0600) -> commits draft with 0600 AND reloads daemon.
+    state.settings_dirty = false;
+    state.pending_actions.push(GuiAction::SaveConfig);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.status.provider == SttProvider::OpenAi
+                && s.banner
+                    .as_ref()
+                    .is_some_and(|b| b.tone == BadgeTone::Success && b.text.contains("saved"))
+        })
+        .await,
+        "expected SaveConfig to reload daemon provider and show Success banner"
+    );
+
+    let saved = Config::load(&env.config_path).expect("reload saved config");
+    assert_eq!(saved.provider, SttProvider::OpenAi);
+    assert_eq!(saved.api_key, "sk_unsaved_draft_key");
+    assert_eq!(
+        saved.endpoint_url.as_deref(),
+        Some("https://draft.example.local/v1")
+    );
+    assert_eq!(
+        saved.custom_glossary,
+        vec!["draft_symbol".to_string(), "second_draft".to_string()]
+    );
+    assert_eq!(saved.theme, ThemeMode::Light);
+    let saved_mode = fs::metadata(&env.config_path)
+        .expect("saved config metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(saved_mode, 0o600);
+
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
+}
+
+#[tokio::test]
+async fn change_ui_lang_persists_only_ui_language_with_0600_and_preserves_unsaved_draft() {
+    use voxlink::config::UiLang;
+
+    let initial_cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "vox_test_saved_key".to_string(),
+        language: "en".to_string(),
+        ui_language: UiLang::En,
+        hotkey_key: "grave".to_string(),
+        ..Config::default()
+    };
+    let env = TempGuiEnv::new("uilang-isolation", &initial_cfg);
+
+    let fake_state = Arc::new(GuiFakeBackendState::default());
+    let shutdown = CancellationToken::new();
+    let daemon_task = tokio::spawn(run_daemon(
+        DaemonOptions {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
+            notify_enabled: false,
+        },
+        shutdown.clone(),
+    ));
+
+    let mut state = GuiState::new(initial_cfg);
+    let ipc = GuiIpcClient::spawn(env.ipc_config(), egui::Context::default());
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| s
+            .daemon_online)
+        .await,
+        "expected daemon online"
+    );
+
+    // Edit in-memory Settings draft WITHOUT clicking Save.
+    state.config.provider = SttProvider::OpenAi;
+    state.config.api_key = "unsaved_draft".to_string();
+    state.settings_dirty = true;
+    state.banner = None;
+
+    state.ui_lang = UiLang::Ru;
+    state
+        .pending_actions
+        .push(GuiAction::ChangeUiLang(UiLang::Ru));
+    ipc.dispatch_actions(&mut state);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        ipc.drain_into(&mut state);
+        if Config::load(&env.config_path)
+            .expect("load cfg")
+            .ui_language
+            == UiLang::Ru
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ui_language did not persist to disk"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let on_disk = Config::load(&env.config_path).expect("reload config");
+    assert_eq!(on_disk.ui_language, UiLang::Ru);
+    assert_eq!(on_disk.provider, SttProvider::Groq);
+    assert_eq!(on_disk.api_key, "vox_test_saved_key");
+    assert_eq!(on_disk.language, "en");
+    assert_eq!(on_disk.hotkey_key, "grave");
+
+    let mode = fs::metadata(&env.config_path)
+        .expect("config metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "config.toml must retain 0600 after PersistUiLang"
+    );
+
+    assert!(state.settings_dirty);
+    assert_eq!(state.config.api_key, "unsaved_draft");
+    assert_eq!(state.config.provider, SttProvider::OpenAi);
+    assert!(
+        state.banner.is_none(),
+        "ChangeUiLang must not emit a save banner, got {:?}",
+        state.banner
+    );
+
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
+}
+
+#[tokio::test]
+async fn slow_mic_start_does_not_block_live_events_or_cancel_and_reports_error_banner() {
+    let cfg = Config::default();
+    let env = TempGuiEnv::new("nonblocking-slow", &cfg);
+
+    let fake_state = Arc::new(GuiFakeBackendState {
+        stt_text: "unused".to_string(),
+        mic_start_delay: Duration::from_millis(900),
+        mic_start_fail: AtomicBool::new(true),
+        rec_started: Notify::new(),
+    });
+    let shutdown = CancellationToken::new();
+    let daemon_task = tokio::spawn(run_daemon(
+        DaemonOptions {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
+            notify_enabled: false,
+        },
+        shutdown.clone(),
+    ));
+
+    let mut state = GuiState::new(cfg);
+    let ipc = GuiIpcClient::spawn(env.ipc_config(), egui::Context::default());
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| s
+            .daemon_online)
+        .await,
+        "expected daemon online"
+    );
+
+    // Fire slow 900ms MicStart command first.
+    let started_at = Instant::now();
+    state
+        .pending_actions
+        .push(GuiAction::MicStart { target: None });
+    ipc.dispatch_actions(&mut state);
+
+    // Immediately fire ToggleDictation -> must reach Recording well before 900ms MicStart finishes.
+    state.pending_actions.push(GuiAction::ToggleDictation);
+    ipc.dispatch_actions(&mut state);
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_millis(500), |s| {
+            s.status.state == DaemonStateKind::Recording
+        })
+        .await,
+        "ToggleDictation + StateChanged were blocked by slow MicStart!"
+    );
+
+    // Immediately fire CancelDictation -> must return to Idle well before 900ms MicStart finishes.
+    state.pending_actions.push(GuiAction::CancelDictation);
+    ipc.dispatch_actions(&mut state);
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_millis(500), |s| {
+            s.status.state == DaemonStateKind::Idle
+        })
+        .await,
+        "CancelDictation was blocked by slow MicStart!"
+    );
+    assert!(
+        started_at.elapsed() < Duration::from_millis(800),
+        "expected Toggle + Cancel roundtrip to complete while MicStart is still running (elapsed={:?})",
+        started_at.elapsed()
+    );
+
+    // When the background MicStart finishes with IpcResponse::Error, GUI gets a Danger banner.
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.banner
+                .as_ref()
+                .is_some_and(|b| b.tone == BadgeTone::Danger)
+        })
+        .await,
+        "expected Danger banner from failing MicStart IPC response"
+    );
+
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
+}
+
+#[tokio::test]
+async fn offline_history_delete_and_clear_surface_sqlite_errors_as_danger_banner() {
+    let dir = make_temp_dir("offline-err");
+    let cfg = Config::default();
+    let config_path = dir.join("config.toml");
+    cfg.save(&config_path).expect("save cfg");
+
+    let ipc_cfg = GuiIpcConfig {
+        socket_path: dir.join("missing.sock"),
+        config_path,
+        history_path: PathBuf::from("/proc/voxlink-unwritable/history.db"),
+        reconnect_delay: Duration::from_secs(60),
+        initial_adb_scan: false,
+    };
+
+    let mut state = GuiState::new(cfg);
+    let ipc = GuiIpcClient::spawn(ipc_cfg, egui::Context::default());
+
+    state
+        .pending_actions
+        .push(GuiAction::DeleteHistory { id: 42 });
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.banner
+                .as_ref()
+                .is_some_and(|b| b.tone == BadgeTone::Danger && b.text.contains("delete history"))
+        })
+        .await,
+        "expected Danger banner on offline SQLite DeleteHistory failure"
+    );
+
+    state.banner = None;
+    state.pending_actions.push(GuiAction::ClearHistory);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            s.banner
+                .as_ref()
+                .is_some_and(|b| b.tone == BadgeTone::Danger && b.text.contains("clear history"))
+        })
+        .await,
+        "expected Danger banner on offline SQLite ClearHistory failure"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn corrupt_socket_response_marks_daemon_offline_with_banner_without_panic() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = make_temp_dir("corrupt-ipc");
+    let socket_path = dir.join("daemon.sock");
+    let config_path = dir.join("config.toml");
+    let history_path = dir.join("history.db");
+    let cfg = Config::default();
+    cfg.save(&config_path).expect("save cfg");
+
+    let listener = UnixListener::bind(&socket_path).expect("bind fake corrupt socket");
+    let server = tokio::spawn(async move {
+        // Serve a few connections returning malformed JSON then exit.
+        for _ in 0..6 {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let _ = w.write_all(b"{corrupt_json\n").await;
+                    let _ = w.flush().await;
+                });
+            }
+        }
+    });
+
+    let ipc_cfg = GuiIpcConfig {
+        socket_path: socket_path.clone(),
+        config_path,
+        history_path,
+        reconnect_delay: Duration::from_secs(60),
+        initial_adb_scan: false,
+    };
+    let mut state = GuiState::new(cfg);
+    let ipc = GuiIpcClient::spawn(ipc_cfg, egui::Context::default());
+
+    state.pending_actions.push(GuiAction::ToggleDictation);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(2), |s| {
+            !s.daemon_online
+                && s.banner
+                    .as_ref()
+                    .is_some_and(|b| b.text.contains("invalid IPC response JSON"))
+        })
+        .await,
+        "expected corrupt JSON IPC reply to mark daemon offline and show warning banner"
+    );
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offscreen_wgpu_renders_ru_and_zh_settings_cleanly() {
+    use voxlink::config::UiLang;
+    use voxlink::gui::headless::render_tab_screenshot;
+
+    let env_dir = std::env::var_os("VOXLINK_TEST_I18N_SHOT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (out_dir, cleanup) = match env_dir {
+        Some(dir) => {
+            fs::create_dir_all(&dir).expect("create VOXLINK_TEST_I18N_SHOT_DIR");
+            (dir, false)
+        }
+        None => (make_temp_dir("i18n-shots"), true),
+    };
+
+    for (lang, name) in [
+        (UiLang::Ru, "settings-ru-dark.png"),
+        (UiLang::Zh, "settings-zh-dark.png"),
+    ] {
+        let path = out_dir.join(name);
+        render_tab_screenshot(&path, ThemeMode::Dark, GuiTab::Settings, lang)
+            .expect("offscreen i18n render must succeed");
+        let meta = fs::metadata(&path).expect("rendered png metadata");
+        assert!(
+            meta.len() > 5_000,
+            "{name} unexpectedly tiny: {}",
+            meta.len()
+        );
+
+        let file = File::open(&path).expect("open rendered i18n png");
+        let decoder = png::Decoder::new(BufReader::new(file));
+        let mut reader = decoder.read_info().expect("decode png header");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("buffer size")];
+        let info = reader.next_frame(&mut buf).expect("decode png pixels");
+        assert_eq!(info.width, 1120, "width mismatch for {name}");
+        assert_eq!(info.height, 720, "height mismatch for {name}");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+
+        let mut unique_rgb: HashSet<(u8, u8, u8)> = HashSet::new();
+        for px in buf[..info.buffer_size()].as_chunks::<4>().0 {
+            unique_rgb.insert((px[0], px[1], px[2]));
+        }
+        assert!(
+            unique_rgb.len() > 20,
+            "{name} has too few unique RGB colors ({})",
+            unique_rgb.len()
+        );
+    }
+
+    if cleanup {
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+}

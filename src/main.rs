@@ -1,0 +1,340 @@
+use std::time::Duration;
+
+use clap::Parser;
+use tokio_util::sync::CancellationToken;
+
+use voxlink::adb;
+use voxlink::audio::{self, DEFAULT_COMPRESS_THRESHOLD_BYTES};
+use voxlink::cli::{Cli, Command, HistoryCmd, MicCmd};
+use voxlink::config::Config;
+use voxlink::daemon::{self, DaemonOptions};
+use voxlink::error::VoxError;
+use voxlink::git_context::{self, DEFAULT_PROMPT_MAX_CHARS};
+use voxlink::history::HistoryStore;
+use voxlink::inject;
+use voxlink::ipc::{self, IpcRequest, IpcResponse};
+use voxlink::mic::MicBridge;
+use voxlink::stt::{SttClient, SttRequest};
+
+const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+const MIC_IPC_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    if let Err(err) = run().await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), VoxError> {
+    let cli = Cli::parse();
+    let cfg = Config::load(&Config::default_path())?;
+    let socket_path = ipc::default_socket_path();
+
+    match cli.command {
+        Command::Daemon => {
+            let shutdown = CancellationToken::new();
+            let sig_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                sig_shutdown.cancel();
+            });
+            daemon::run_daemon(DaemonOptions::from_defaults(), shutdown).await
+        }
+
+        Command::Toggle => {
+            let resp = ipc::send_request(&socket_path, IpcRequest::Toggle, IPC_TIMEOUT).await?;
+            print_ipc_status_or_err(resp)
+        }
+
+        Command::Cancel => {
+            let resp = ipc::send_request(&socket_path, IpcRequest::Cancel, IPC_TIMEOUT).await?;
+            print_ipc_status_or_err(resp)
+        }
+
+        Command::Status => {
+            match ipc::send_request(&socket_path, IpcRequest::Status, IPC_TIMEOUT).await {
+                Ok(IpcResponse::Status(st)) => {
+                    println!("Daemon: online");
+                    println!("State: {:?}", st.state);
+                    println!("Session: #{}", st.session_id);
+                    println!("Provider: {}", st.provider.as_str());
+                    println!(
+                        "Virtual mic: {} ({})",
+                        st.mic.source_name,
+                        if st.mic.active { "streaming" } else { "idle" }
+                    );
+                    if let Some(serial) = st.mic.device_serial.as_deref() {
+                        println!("Device: {serial}");
+                    }
+                    if let Some(repo) = st.active_repo.as_deref() {
+                        let branch = st.active_branch.as_deref().unwrap_or("-");
+                        println!("Context: {repo} ({branch})");
+                    }
+                    if let Some(ms) = st.last_latency_ms {
+                        println!("Last latency: {ms} ms");
+                    }
+                    let hk_state = if st.hotkey.active {
+                        format!("active, {} keyboard(s)", st.hotkey.devices_grabbed)
+                    } else if let Some(err) = st.hotkey.error.as_deref() {
+                        format!("inactive: {err}")
+                    } else {
+                        "disabled".to_string()
+                    };
+                    println!(
+                        "Hotkey: {} · {} ({hk_state})",
+                        st.hotkey.mode.as_str(),
+                        voxlink::hotkey::key_display_label(&st.hotkey.key),
+                    );
+                    Ok(())
+                }
+                Ok(IpcResponse::Error { message }) => Err(VoxError::Ipc(message)),
+                Ok(_) => Err(VoxError::Ipc(
+                    "unexpected daemon status response".to_string(),
+                )),
+                Err(_) => {
+                    println!("Daemon: offline");
+                    println!("Socket: {}", socket_path.display());
+                    println!("Provider: {}", cfg.provider.as_str());
+                    println!("Virtual mic: {}", cfg.virtual_mic_name);
+                    Ok(())
+                }
+            }
+        }
+
+        Command::Mic { cmd } => match cmd {
+            MicCmd::Start { serial } | MicCmd::Ensure { serial } => {
+                let resp = ipc::send_request(
+                    &socket_path,
+                    IpcRequest::MicStart { target: serial },
+                    MIC_IPC_TIMEOUT,
+                )
+                .await?;
+                print_ipc_status_or_err(resp)
+            }
+            MicCmd::Stop => {
+                let resp =
+                    ipc::send_request(&socket_path, IpcRequest::MicStop, MIC_IPC_TIMEOUT).await?;
+                print_ipc_status_or_err(resp)
+            }
+            MicCmd::Status => {
+                if let Ok(IpcResponse::Status(st)) =
+                    ipc::send_request(&socket_path, IpcRequest::Status, IPC_TIMEOUT).await
+                {
+                    println!("Virtual mic: {}", st.mic.source_name);
+                    println!("Streaming: {}", st.mic.active);
+                    println!(
+                        "Device: {}",
+                        st.mic.device_serial.as_deref().unwrap_or("none")
+                    );
+                    println!(
+                        "Hardware mic fallback: {}",
+                        st.mic.fallback_hardware_source.as_deref().unwrap_or("none")
+                    );
+                    return Ok(());
+                }
+
+                let devices = adb::list_online_devices().await.unwrap_or_default();
+                let mdns = adb::list_mdns_services().await.unwrap_or_default();
+                let fallback =
+                    MicBridge::detect_hardware_mic_fallback(Some(&cfg.virtual_mic_name)).await;
+                println!("Virtual mic: {}", cfg.virtual_mic_name);
+                println!("ADB online devices: {}", devices.len());
+                for dev in devices {
+                    println!(
+                        "  {} ({:?}, model: {})",
+                        dev.serial,
+                        dev.transport,
+                        dev.model.as_deref().unwrap_or("unknown")
+                    );
+                }
+                println!("ADB mDNS services: {}", mdns.len());
+                for svc in mdns {
+                    println!("  {} [{:?}] {}", svc.name, svc.kind, svc.endpoint);
+                }
+                println!(
+                    "Hardware mic fallback: {}",
+                    fallback.as_deref().unwrap_or("none")
+                );
+                Ok(())
+            }
+            MicCmd::Pair { endpoint, code } => {
+                let msg = adb::pair_with_code(&endpoint, &code, Duration::from_secs(10)).await?;
+                println!("{msg}");
+                Ok(())
+            }
+            MicCmd::Qr => {
+                let (service, password, payload) = adb::generate_pairing_session();
+                println!("Service:  {service}");
+                println!("Password: {password}");
+                println!("Payload:  {payload}");
+                Ok(())
+            }
+        },
+
+        Command::History { cmd } => match cmd {
+            HistoryCmd::List { query, limit } => {
+                let items = match ipc::send_request(
+                    &socket_path,
+                    IpcRequest::ListHistory {
+                        query: query.clone(),
+                        limit,
+                    },
+                    IPC_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(IpcResponse::History(items)) => items,
+                    _ => {
+                        let store = HistoryStore::open_with_max_entries(
+                            &HistoryStore::default_path(),
+                            cfg.history_max_entries,
+                        )?;
+                        store.list(query.as_deref(), limit)?
+                    }
+                };
+                if items.is_empty() {
+                    println!("No dictation history entries.");
+                } else {
+                    for item in items {
+                        println!("#{} [{}ms] {}", item.id, item.latency_ms, item.text);
+                    }
+                }
+                Ok(())
+            }
+            HistoryCmd::Delete { id } => {
+                if let Ok(IpcResponse::Ok { message }) =
+                    ipc::send_request(&socket_path, IpcRequest::DeleteHistory { id }, IPC_TIMEOUT)
+                        .await
+                {
+                    println!("{message}");
+                    return Ok(());
+                }
+                let store = HistoryStore::open_with_max_entries(
+                    &HistoryStore::default_path(),
+                    cfg.history_max_entries,
+                )?;
+                if store.delete(id)? {
+                    println!("Deleted entry #{id}");
+                } else {
+                    println!("Entry #{id} not found");
+                }
+                Ok(())
+            }
+            HistoryCmd::Clear => {
+                if let Ok(IpcResponse::Ok { message }) =
+                    ipc::send_request(&socket_path, IpcRequest::ClearHistory, IPC_TIMEOUT).await
+                {
+                    println!("{message}");
+                    return Ok(());
+                }
+                let store = HistoryStore::open_with_max_entries(
+                    &HistoryStore::default_path(),
+                    cfg.history_max_entries,
+                )?;
+                let removed = store.clear()?;
+                println!("Cleared {removed} history entries");
+                Ok(())
+            }
+        },
+
+        Command::Context => {
+            let ctx =
+                match ipc::send_request(&socket_path, IpcRequest::GetContext, IPC_TIMEOUT).await {
+                    Ok(IpcResponse::Context(ctx)) => ctx,
+                    _ => {
+                        let win = inject::detect_focused_window();
+                        let cwd = win
+                            .pid
+                            .and_then(git_context::resolve_cwd_for_pid)
+                            .or_else(|| std::env::current_dir().ok())
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        git_context::extract_git_context(
+                            &cwd,
+                            &cfg.custom_glossary,
+                            DEFAULT_PROMPT_MAX_CHARS,
+                        )
+                    }
+                };
+            println!("Repo: {}", ctx.repo_name.as_deref().unwrap_or("none"));
+            println!("Branch: {}", ctx.branch.as_deref().unwrap_or("none"));
+            println!("Changed files: {}", ctx.changed_files.len());
+            println!("Prompt: {}", ctx.prompt);
+            Ok(())
+        }
+
+        Command::TestAudio { path } => {
+            let upload = audio::prepare_upload_audio(&path, DEFAULT_COMPRESS_THRESHOLD_BYTES)?;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let ctx = git_context::extract_git_context(
+                &cwd,
+                &cfg.custom_glossary,
+                DEFAULT_PROMPT_MAX_CHARS,
+            );
+            let client = SttClient::new(&cfg)?;
+            let res = client
+                .transcribe(
+                    SttRequest {
+                        audio: upload,
+                        prompt: ctx.prompt,
+                        language: cfg.language,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+            if res.dropped_as_silence {
+                println!("[{}ms] (silence)", res.latency_ms);
+            } else {
+                println!("[{}ms] {}", res.latency_ms, res.text);
+            }
+            Ok(())
+        }
+
+        Command::Gui(args) => voxlink::gui::run_gui(args),
+    }
+}
+
+fn print_ipc_status_or_err(resp: IpcResponse) -> Result<(), VoxError> {
+    match resp {
+        IpcResponse::Status(st) => {
+            println!("State: {:?} (session #{})", st.state, st.session_id);
+            Ok(())
+        }
+        IpcResponse::Ok { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(VoxError::Ipc(message)),
+        other => Err(VoxError::Ipc(format!("unexpected IPC response: {other:?}"))),
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = term {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

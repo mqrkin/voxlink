@@ -1,0 +1,8 @@
+/target
+*.wav
+*.ogg
+*.db
+*.db-wal
+*.db-shm
+.env*
+config.toml

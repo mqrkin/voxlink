@@ -1,0 +1,13 @@
+[Unit]
+Description=VoxLink PipeWire Virtual Mic and Wayland Voice Dictation Daemon
+After=graphical-session.target pipewire.service pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/voxlink daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
