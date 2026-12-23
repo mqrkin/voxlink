@@ -29,11 +29,15 @@ pub enum IpcRequest {
     DeleteHistory { id: i64 },
     ClearHistory,
     ReloadConfig,
+    ModelDownload,
+    ModelCancelDownload,
+    ModelDelete,
     Subscribe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Status(DaemonStatus),
     Ok { message: String },
@@ -44,6 +48,7 @@ pub enum IpcResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonEvent {
     StateChanged(DaemonStatus),
     RmsLevel {
@@ -51,6 +56,7 @@ pub enum DaemonEvent {
         db: f32,
     },
     DictationDone(HistoryEntry),
+    ModelProgress(crate::parakeet::ModelStatus),
     Toast {
         level: String,
         title: String,

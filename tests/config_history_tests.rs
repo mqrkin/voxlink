@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser;
-use voxlink::cli::{Cli, Command, GuiArgs, MicCmd};
+use voxlink::cli::{Cli, Command, GuiArgs, MicCmd, ModelCmd};
 use voxlink::config::{Config, PasteMode, SttProvider, ThemeMode, UiLang};
 use voxlink::error::VoxError;
 use voxlink::history::{HistoryStore, NewEntry};
@@ -84,6 +84,60 @@ fn config_save_sets_0700_parent_and_0600_file_atomically() {
 
     let loaded = Config::load(&cfg_path).expect("reload config");
     assert_eq!(loaded, cfg);
+}
+
+#[test]
+fn config_parakeet_provider_roundtrip_and_effective_model_dir() {
+    let tmp = TempTestDir::new("cfg-parakeet");
+    let cfg_path = tmp.path.join("config.toml");
+
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        parakeet_model_dir: Some("/tmp/custom-parakeet".to_string()),
+        model: SttProvider::Parakeet.default_model().to_string(),
+        ..Config::default()
+    };
+
+    cfg.save(&cfg_path).expect("save parakeet config");
+    let raw = fs::read_to_string(&cfg_path).expect("read saved config");
+    assert!(raw.contains("provider = \"parakeet\""));
+    assert!(raw.contains("parakeet_model_dir = \"/tmp/custom-parakeet\""));
+
+    let loaded = Config::load(&cfg_path).expect("reload parakeet config");
+    assert_eq!(loaded.provider, SttProvider::Parakeet);
+    assert_eq!(loaded.provider.as_str(), "parakeet");
+    assert_eq!(loaded.provider.default_endpoint(), "");
+    assert_eq!(loaded.provider.default_model(), "parakeet-tdt-0.6b-v3-int8");
+    assert_eq!(loaded.provider.env_var_name(), None);
+    assert_eq!(
+        loaded.effective_parakeet_model_dir(),
+        PathBuf::from("/tmp/custom-parakeet")
+    );
+
+    let trimmed_cfg = Config {
+        provider: SttProvider::Parakeet,
+        parakeet_model_dir: Some("  /tmp/trimmed-parakeet  ".to_string()),
+        ..Config::default()
+    };
+    assert_eq!(
+        trimmed_cfg.effective_parakeet_model_dir(),
+        PathBuf::from("/tmp/trimmed-parakeet")
+    );
+
+    let default_dir = voxlink::parakeet::default_model_dir();
+    let ws_cfg = Config {
+        provider: SttProvider::Parakeet,
+        parakeet_model_dir: Some("   ".to_string()),
+        ..Config::default()
+    };
+    assert_eq!(ws_cfg.effective_parakeet_model_dir(), default_dir);
+
+    let none_cfg = Config {
+        provider: SttProvider::Parakeet,
+        parakeet_model_dir: None,
+        ..Config::default()
+    };
+    assert_eq!(none_cfg.effective_parakeet_model_dir(), default_dir);
 }
 
 #[test]
@@ -281,6 +335,39 @@ fn cli_parses_valid_commands_and_rejects_unknown() {
             screenshot: Some(PathBuf::from("/tmp/out")),
             theme: None,
         })
+    );
+
+    let model_status =
+        Cli::try_parse_from(["voxlink", "model", "status"]).expect("parse model status");
+    assert_eq!(
+        model_status.command,
+        Command::Model {
+            cmd: ModelCmd::Status,
+        }
+    );
+
+    let model_download =
+        Cli::try_parse_from(["voxlink", "model", "download"]).expect("parse model download");
+    assert_eq!(
+        model_download.command,
+        Command::Model {
+            cmd: ModelCmd::Download,
+        }
+    );
+
+    let model_delete =
+        Cli::try_parse_from(["voxlink", "model", "delete"]).expect("parse model delete");
+    assert_eq!(
+        model_delete.command,
+        Command::Model {
+            cmd: ModelCmd::Delete,
+        }
+    );
+
+    let bad_model = Cli::try_parse_from(["voxlink", "model", "invalid-action"]);
+    assert!(
+        bad_model.is_err(),
+        "unknown model subcommand must be rejected"
     );
 
     let bad = Cli::try_parse_from(["voxlink", "nonexistent-cmd"]);

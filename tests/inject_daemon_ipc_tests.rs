@@ -331,13 +331,14 @@ use tokio_util::sync::CancellationToken;
 use voxlink::audio::{RecordedClip, UploadAudio};
 use voxlink::config::{Config, SttProvider};
 use voxlink::daemon::{
-    DaemonBackend, DaemonOptions, DaemonStateKind, RecordingSession, run_daemon,
+    BoxFuture, DaemonBackend, DaemonOptions, DaemonStateKind, RecordingSession, run_daemon,
 };
 use voxlink::error::VoxError;
 use voxlink::git_context::GitContext;
 use voxlink::inject::FocusedWindow;
 use voxlink::ipc::{DaemonEvent, EventSubscription, IpcRequest, IpcResponse, send_request};
 use voxlink::mic::MicStatus;
+use voxlink::parakeet::ModelStatus;
 use voxlink::stt::{SttRequest, SttResult};
 
 static DAEMON_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -402,6 +403,12 @@ struct FakeBackendConfig {
     stt_delay_override: std::sync::Mutex<Option<Duration>>,
     stt_text_override: std::sync::Mutex<Option<String>>,
     ignore_cancel_once: AtomicBool,
+    download_delay: std::sync::Mutex<Duration>,
+    download_calls: AtomicUsize,
+    unload_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
+    model_installed: AtomicBool,
+    download_started_notify: Notify,
 }
 
 struct FakeBackend {
@@ -651,6 +658,68 @@ impl DaemonBackend for FakeBackend {
                 fallback_hardware_source: None,
             })
         })
+    }
+
+    fn model_status(&self, cfg: &Config) -> ModelStatus {
+        let installed = self.state.model_installed.load(Ordering::SeqCst);
+        let total_bytes = 1_000_000;
+        ModelStatus {
+            installed,
+            model_dir: cfg.effective_parakeet_model_dir(),
+            bytes_on_disk: if installed { total_bytes } else { 0 },
+            total_bytes,
+            downloading: false,
+            downloaded_bytes: if installed { total_bytes } else { 0 },
+            error: None,
+        }
+    }
+
+    fn unload_model(&self) {
+        self.state.unload_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn download_model<'a>(
+        &'a self,
+        cfg: &'a Config,
+        cancel: CancellationToken,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<ModelStatus, VoxError>> {
+        let state = Arc::clone(&self.state);
+        let model_dir = cfg.effective_parakeet_model_dir();
+        Box::pin(async move {
+            state.download_calls.fetch_add(1, Ordering::SeqCst);
+            state.download_started_notify.notify_waiters();
+            let delay = *state.download_delay.lock().unwrap();
+            let total_bytes = 1_000_000_u64;
+            on_progress(250_000, total_bytes);
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(VoxError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(VoxError::Cancelled);
+            }
+            on_progress(total_bytes, total_bytes);
+            state.model_installed.store(true, Ordering::SeqCst);
+            Ok(ModelStatus {
+                installed: true,
+                model_dir,
+                bytes_on_disk: total_bytes,
+                total_bytes,
+                downloading: false,
+                downloaded_bytes: total_bytes,
+                error: None,
+            })
+        })
+    }
+
+    fn delete_model(&self, _cfg: &Config) -> Result<u64, VoxError> {
+        self.state.delete_calls.fetch_add(1, Ordering::SeqCst);
+        let was_installed = self.state.model_installed.swap(false, Ordering::SeqCst);
+        Ok(if was_installed { 1_000_000 } else { 0 })
     }
 }
 
@@ -1259,6 +1328,107 @@ fn cli_context_offline_status_and_mic_status_exit_zero_without_daemon() {
         mic_stdout.contains("Virtual mic:"),
         "unexpected mic status output: {mic_stdout}"
     );
+
+    // 4. Positive & negative CLI probes for `voxlink model` and `voxlink test-audio` (Parakeet)
+    let xdg_cfg = tmp.dir.join("xdg-cfg");
+    let xdg_data = tmp.dir.join("xdg-data");
+    fs::create_dir_all(xdg_cfg.join("voxlink")).expect("create xdg cfg dir");
+    fs::create_dir_all(&xdg_data).expect("create xdg data dir");
+    Config {
+        provider: SttProvider::Parakeet,
+        ..Config::default()
+    }
+    .save(&xdg_cfg.join("voxlink").join("config.toml"))
+    .expect("save parakeet cli probe config");
+
+    let ms_out = StdCommand::new(bin)
+        .args(["model", "status"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("VOXLINK_SOCKET", &absent_sock)
+        .env("VOXLINK_NO_NOTIFY", "1")
+        .output()
+        .expect("run voxlink model status");
+    assert!(
+        ms_out.status.success(),
+        "offline voxlink model status failed: {}",
+        String::from_utf8_lossy(&ms_out.stderr)
+    );
+    let ms_stdout = String::from_utf8_lossy(&ms_out.stdout);
+    assert!(ms_stdout.contains("Model: parakeet-tdt-0.6b-v3-int8"));
+    assert!(ms_stdout.contains("Installed: no"));
+
+    let md_out = StdCommand::new(bin)
+        .args(["model", "delete"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("VOXLINK_SOCKET", &absent_sock)
+        .env("VOXLINK_NO_NOTIFY", "1")
+        .output()
+        .expect("run voxlink model delete");
+    assert!(
+        md_out.status.success(),
+        "offline voxlink model delete failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md_stdout = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_stdout.contains("0 bytes freed"));
+
+    let bad_model = StdCommand::new(bin)
+        .args(["model", "invalid-action"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("VOXLINK_SOCKET", &absent_sock)
+        .env("VOXLINK_NO_NOTIFY", "1")
+        .output()
+        .expect("run voxlink model invalid-action");
+    assert!(
+        !bad_model.status.success(),
+        "invalid model subcommand must fail"
+    );
+
+    // Minimal valid 1-second 16kHz mono PCM16 WAV (32,000 bytes payload)
+    let wav_path = tmp.dir.join("probe.wav");
+    let mut wav = Vec::with_capacity(44 + 32_000);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 32_000).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.resize(44 + 32_000, 0);
+    fs::write(&wav_path, &wav).expect("write probe wav");
+
+    let ta_out = StdCommand::new(bin)
+        .args(["test-audio", wav_path.to_str().unwrap()])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("VOXLINK_SOCKET", &absent_sock)
+        .env("VOXLINK_NO_NOTIFY", "1")
+        .output()
+        .expect("run voxlink test-audio");
+    assert!(
+        !ta_out.status.success(),
+        "test-audio with missing parakeet model must exit non-zero"
+    );
+    let ta_stderr = String::from_utf8_lossy(&ta_out.stderr);
+    if cfg!(feature = "parakeet") {
+        assert!(
+            ta_stderr.contains("Parakeet offline model is not downloaded yet"),
+            "unexpected test-audio stderr: {ta_stderr}"
+        );
+    } else {
+        assert!(
+            ta_stderr.contains("without the 'parakeet' feature"),
+            "unexpected no-default-features test-audio stderr: {ta_stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2235,4 +2405,314 @@ async fn daemon_fails_cleanly_on_corrupt_sqlite_history_without_leaving_socket()
         !env.socket_path.exists(),
         "daemon must not leave a socket behind when startup fails on corrupt history.db"
     );
+}
+
+async fn wait_for_model_not_downloading(socket_path: &Path) -> voxlink::daemon::DaemonStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && !st.model.downloading
+        {
+            return st;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("daemon model download did not finish within timeout");
+}
+
+#[tokio::test]
+async fn daemon_model_download_is_single_flight_streams_progress_and_supports_cancel() {
+    let env = TempDaemonEnv::new("model-download");
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        download_delay: std::sync::Mutex::new(Duration::from_millis(120)),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+    let _ = sub.next_event().await.expect("initial state event");
+
+    // 1. Two concurrent ModelDownload requests serialize to a single in-flight transfer.
+    let (r1, r2) = tokio::join!(
+        send_request(
+            &env.socket_path,
+            IpcRequest::ModelDownload,
+            Duration::from_secs(1)
+        ),
+        send_request(
+            &env.socket_path,
+            IpcRequest::ModelDownload,
+            Duration::from_secs(1)
+        ),
+    );
+    assert!(matches!(r1, Ok(IpcResponse::Status(_))));
+    assert!(matches!(r2, Ok(IpcResponse::Status(_))));
+
+    let done_status = wait_for_model_not_downloading(&env.socket_path).await;
+    assert!(done_status.model.installed);
+    assert_eq!(fake_cfg.download_calls.load(Ordering::SeqCst), 1);
+
+    let mut saw_progress = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(80), sub.next_event()).await {
+            Ok(Ok(Some(DaemonEvent::ModelProgress(m)))) => {
+                saw_progress = true;
+                if m.installed && !m.downloading {
+                    break;
+                }
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        saw_progress,
+        "subscriber must receive DaemonEvent::ModelProgress"
+    );
+
+    // 2. Slow second download + ModelCancelDownload cancels promptly.
+    fake_cfg.model_installed.store(false, Ordering::SeqCst);
+    *fake_cfg.download_delay.lock().unwrap() = Duration::from_secs(5);
+    let started = fake_cfg.download_started_notify.notified();
+    let dl2 = send_request(
+        &env.socket_path,
+        IpcRequest::ModelDownload,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("start second download");
+    assert!(matches!(dl2, IpcResponse::Status(st) if st.model.downloading));
+    tokio::time::timeout(Duration::from_secs(1), started)
+        .await
+        .expect("second download started");
+
+    let cancel_resp = send_request(
+        &env.socket_path,
+        IpcRequest::ModelCancelDownload,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("cancel download");
+    assert!(
+        matches!(cancel_resp, IpcResponse::Ok { ref message } if message.contains("Cancelled")),
+        "expected cancelled Ok response, got {cancel_resp:?}"
+    );
+    let after_cancel = wait_for_model_not_downloading(&env.socket_path).await;
+    assert!(!after_cancel.model.downloading);
+    assert!(!after_cancel.model.installed);
+
+    let idle_cancel = send_request(
+        &env.socket_path,
+        IpcRequest::ModelCancelDownload,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("cancel when idle");
+    assert!(
+        matches!(idle_cancel, IpcResponse::Ok { ref message } if message.contains("No active")),
+        "expected no-active Ok response, got {idle_cancel:?}"
+    );
+
+    // 3. Third slow download + ModelDelete rejects while downloading and cancels cleanly.
+    let started3 = fake_cfg.download_started_notify.notified();
+    let dl3 = send_request(
+        &env.socket_path,
+        IpcRequest::ModelDownload,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("start third download");
+    assert!(matches!(dl3, IpcResponse::Status(st) if st.model.downloading));
+    tokio::time::timeout(Duration::from_secs(1), started3)
+        .await
+        .expect("third download started");
+
+    let del_during_dl = send_request(
+        &env.socket_path,
+        IpcRequest::ModelDelete,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("delete during download");
+    assert!(
+        matches!(del_during_dl, IpcResponse::Error { .. }),
+        "expected Error when deleting during download, got {del_during_dl:?}"
+    );
+    assert_eq!(fake_cfg.delete_calls.load(Ordering::SeqCst), 0);
+
+    let after_del_cancel = wait_for_model_not_downloading(&env.socket_path).await;
+    assert!(!after_del_cancel.model.downloading);
+    assert!(!after_del_cancel.model.installed);
+    assert_eq!(fake_cfg.delete_calls.load(Ordering::SeqCst), 0);
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_model_delete_rejects_while_transcribing_parakeet_and_succeeds_when_idle() {
+    let env = TempDaemonEnv::new("model-delete-busy");
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        ..Config::default()
+    };
+    cfg.save(&env.config_path).expect("save parakeet config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        stt_delay: Duration::from_millis(350),
+        stt_text: "offline parakeet text".to_string(),
+        model_installed: AtomicBool::new(true),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let rec_started = fake_cfg.rec_started_notify.notified();
+    let stt_started = fake_cfg.stt_started_notify.notified();
+
+    let _ = send_request(
+        &env.socket_path,
+        IpcRequest::RecordStart,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("record start");
+    tokio::time::timeout(Duration::from_secs(1), rec_started)
+        .await
+        .expect("recording started");
+
+    // Wait until state reaches Recording before sending RecordStop.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.state == DaemonStateKind::Recording
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = send_request(
+        &env.socket_path,
+        IpcRequest::RecordStop,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("record stop");
+    tokio::time::timeout(Duration::from_secs(1), stt_started)
+        .await
+        .expect("transcription started");
+
+    let busy_del = send_request(
+        &env.socket_path,
+        IpcRequest::ModelDelete,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("delete while transcribing");
+    assert!(
+        matches!(busy_del, IpcResponse::Error { .. }),
+        "expected Error when deleting model during Parakeet transcription, got {busy_del:?}"
+    );
+    assert_eq!(fake_cfg.delete_calls.load(Ordering::SeqCst), 0);
+
+    let _ = wait_for_idle_status(&env.socket_path).await;
+
+    let idle_del = send_request(
+        &env.socket_path,
+        IpcRequest::ModelDelete,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("delete when idle");
+    match idle_del {
+        IpcResponse::Status(st) => assert!(!st.model.installed),
+        other => panic!("expected Status after idle ModelDelete, got {other:?}"),
+    }
+    assert!(fake_cfg.unload_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(fake_cfg.delete_calls.load(Ordering::SeqCst), 1);
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_reload_config_unloads_parakeet_when_switching_to_cloud_provider() {
+    let env = TempDaemonEnv::new("model-reload-unload");
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        ..Config::default()
+    };
+    cfg.save(&env.config_path).expect("save parakeet config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        model_installed: AtomicBool::new(true),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let initial = send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1))
+        .await
+        .expect("initial status");
+    assert!(matches!(
+        initial,
+        IpcResponse::Status(st) if st.provider == SttProvider::Parakeet && st.model.installed
+    ));
+    assert_eq!(fake_cfg.unload_calls.load(Ordering::SeqCst), 0);
+
+    let new_cfg = Config {
+        provider: SttProvider::Groq,
+        ..Config::default()
+    };
+    new_cfg.save(&env.config_path).expect("save groq config");
+
+    let reload = send_request(
+        &env.socket_path,
+        IpcRequest::ReloadConfig,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("reload config");
+    match reload {
+        IpcResponse::Status(st) => assert_eq!(st.provider, SttProvider::Groq),
+        other => panic!("expected Status on ReloadConfig, got {other:?}"),
+    }
+    assert!(fake_cfg.unload_calls.load(Ordering::SeqCst) >= 1);
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
 }

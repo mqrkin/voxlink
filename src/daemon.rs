@@ -23,6 +23,7 @@ use crate::hotkey::{HotkeyEngineHandle, HotkeyStatus, HotkeyTrigger};
 use crate::inject::{self, FocusedWindow, PasteShortcut};
 use crate::ipc::{self, DaemonEvent, IpcRequest, IpcResponse};
 use crate::mic::{MicBridge, MicStatus};
+use crate::parakeet::{self, ModelStatus, ParakeetEngine};
 use crate::stt::{SttClient, SttRequest, SttResult};
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -51,6 +52,8 @@ pub struct DaemonStatus {
     pub active_branch: Option<String>,
     pub provider: SttProvider,
     pub hotkey: HotkeyStatus,
+    #[serde(default)]
+    pub model: ModelStatus,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -159,16 +162,41 @@ pub trait DaemonBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<MicStatus, VoxError>>;
 
     fn stop_mic<'a>(&'a self, cfg: &'a Config) -> BoxFuture<'a, Result<MicStatus, VoxError>>;
+
+    fn model_status(&self, _cfg: &Config) -> ModelStatus {
+        ModelStatus::default()
+    }
+
+    fn unload_model(&self) {}
+
+    fn download_model<'a>(
+        &'a self,
+        _cfg: &'a Config,
+        _cancel: CancellationToken,
+        _on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<ModelStatus, VoxError>> {
+        Box::pin(async {
+            Err(VoxError::Ipc(
+                "model download unsupported by test backend".to_string(),
+            ))
+        })
+    }
+
+    fn delete_model(&self, _cfg: &Config) -> Result<u64, VoxError> {
+        Ok(0)
+    }
 }
 
 pub struct RealDaemonBackend {
     bridge: AsyncMutex<Option<MicBridge>>,
+    parakeet: Arc<ParakeetEngine>,
 }
 
 impl Default for RealDaemonBackend {
     fn default() -> Self {
         Self {
             bridge: AsyncMutex::new(None),
+            parakeet: Arc::new(ParakeetEngine::default()),
         }
     }
 }
@@ -301,6 +329,26 @@ impl DaemonBackend for RealDaemonBackend {
         req: SttRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<SttResult, VoxError>> {
+        if cfg.provider == SttProvider::Parakeet {
+            let engine = Arc::clone(&self.parakeet);
+            let model_dir = cfg.effective_parakeet_model_dir();
+            let glossary = cfg.custom_glossary.clone();
+            return Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(VoxError::Cancelled);
+                }
+                match tokio::task::spawn_blocking(move || {
+                    engine.transcribe(&model_dir, req, &glossary, cancel)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => Err(VoxError::Audio(format!(
+                        "Parakeet worker join error: {err}"
+                    ))),
+                }
+            });
+        }
         Box::pin(async move {
             let client = SttClient::new(cfg)?;
             client.transcribe(req, cancel).await
@@ -350,6 +398,33 @@ impl DaemonBackend for RealDaemonBackend {
             })
         })
     }
+
+    fn model_status(&self, cfg: &Config) -> ModelStatus {
+        parakeet::inspect_model_dir(&cfg.effective_parakeet_model_dir())
+    }
+
+    fn unload_model(&self) {
+        self.parakeet.unload();
+    }
+
+    fn download_model<'a>(
+        &'a self,
+        cfg: &'a Config,
+        cancel: CancellationToken,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> BoxFuture<'a, Result<ModelStatus, VoxError>> {
+        let model_dir = cfg.effective_parakeet_model_dir();
+        Box::pin(async move {
+            parakeet::download_model(&model_dir, cancel, move |downloaded, total| {
+                on_progress(downloaded, total);
+            })
+            .await
+        })
+    }
+
+    fn delete_model(&self, cfg: &Config) -> Result<u64, VoxError> {
+        parakeet::delete_model_dir(&cfg.effective_parakeet_model_dir())
+    }
 }
 
 pub struct DaemonOptions {
@@ -377,6 +452,7 @@ struct DaemonInner {
     status: DaemonStatus,
     active_cancel: Option<CancellationToken>,
     active_stop: Option<CancellationToken>,
+    model_download_cancel: Option<CancellationToken>,
 }
 
 struct DaemonShared {
@@ -401,6 +477,10 @@ impl DaemonShared {
 
     fn broadcast_state(&self, status: DaemonStatus) {
         let _ = self.events_tx.send(DaemonEvent::StateChanged(status));
+    }
+
+    fn broadcast_model_progress(&self, model: ModelStatus) {
+        let _ = self.events_tx.send(DaemonEvent::ModelProgress(model));
     }
 
     fn emit_toast(&self, level: &str, title: &str, body: &str) {
@@ -444,6 +524,7 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
 
     let initial_mic = backend.mic_status(&config).await;
     let initial_hotkey = HotkeyStatus::from_config(&config);
+    let initial_model = backend.model_status(&config);
     let initial_status = DaemonStatus {
         state: DaemonStateKind::Idle,
         session_id: 0,
@@ -454,6 +535,7 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
         active_branch: None,
         provider: config.provider,
         hotkey: initial_hotkey,
+        model: initial_model,
     };
 
     let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -463,6 +545,7 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
             status: initial_status,
             active_cancel: None,
             active_stop: None,
+            model_download_cancel: None,
         }),
         history: Mutex::new(history),
         backend,
@@ -561,16 +644,20 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
         hk.shutdown();
     }
 
-    // Cancel any active dictation and stop owned scrcpy bridge before unlinking socket.
+    // Cancel any active dictation/model download and stop owned scrcpy bridge before unlinking socket.
     let cfg_for_stop = {
         let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
         if let Some(cancel) = inner.active_cancel.take() {
             cancel.cancel();
         }
+        if let Some(dl_cancel) = inner.model_download_cancel.take() {
+            dl_cancel.cancel();
+        }
         inner.active_stop = None;
         inner.status.state = DaemonStateKind::Idle;
         inner.config.clone()
     };
+    shared.backend.unload_model();
     let _ = shared.backend.stop_mic(&cfg_for_stop).await;
     let _ = fs::remove_file(&opts.socket_path);
     Ok(())
@@ -921,8 +1008,13 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
                 {
                     hk.update_config(new_cfg.clone());
                 }
-                let status = {
+                let refreshed_model = shared.backend.model_status(&new_cfg);
+                let (status, should_unload) = {
                     let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    let old_dir = inner.config.effective_parakeet_model_dir();
+                    let new_dir = new_cfg.effective_parakeet_model_dir();
+                    let should_unload =
+                        new_cfg.provider != SttProvider::Parakeet || new_dir != old_dir;
                     inner.status.provider = new_cfg.provider;
                     inner.status.mic.source_name = new_cfg.virtual_mic_name.clone();
                     inner.status.hotkey.mode = new_cfg.hotkey_mode;
@@ -930,9 +1022,15 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
                     inner.status.hotkey.hold_threshold_ms =
                         crate::hotkey::clamp_hold_threshold(new_cfg.hold_threshold_ms);
                     inner.status.hotkey.tap_passthrough = new_cfg.hotkey_tap_passthrough;
+                    if !inner.status.model.downloading {
+                        inner.status.model = refreshed_model;
+                    }
                     inner.config = new_cfg;
-                    inner.status.clone()
+                    (inner.status.clone(), should_unload)
                 };
+                if should_unload {
+                    shared.backend.unload_model();
+                }
                 shared.broadcast_state(status.clone());
                 IpcResponse::Status(status)
             }
@@ -940,6 +1038,184 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
                 message: err.to_string(),
             },
         },
+
+        IpcRequest::ModelDownload => {
+            let start = {
+                let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                if inner.status.model.downloading {
+                    return IpcResponse::Status(inner.status.clone());
+                }
+                let cancel = CancellationToken::new();
+                inner.model_download_cancel = Some(cancel.clone());
+                inner.status.model.downloading = true;
+                inner.status.model.downloaded_bytes = 0;
+                inner.status.model.error = None;
+                (inner.config.clone(), cancel, inner.status.clone())
+            };
+            let (cfg, cancel, status) = start;
+            shared.broadcast_model_progress(status.model.clone());
+            shared.broadcast_state(status.clone());
+
+            let shared_task = Arc::clone(shared);
+            tokio::spawn(async move {
+                let shared_prog = Arc::clone(&shared_task);
+                let on_progress: Arc<dyn Fn(u64, u64) + Send + Sync> =
+                    Arc::new(move |downloaded, total| {
+                        let model_snap = {
+                            let mut inner = shared_prog
+                                .inner
+                                .lock()
+                                .expect("daemon state lock poisoned");
+                            inner.status.model.downloading = true;
+                            inner.status.model.downloaded_bytes = downloaded;
+                            if total > 0 {
+                                inner.status.model.total_bytes = total;
+                            }
+                            inner.status.model.clone()
+                        };
+                        shared_prog.broadcast_model_progress(model_snap);
+                    });
+
+                let res = shared_task
+                    .backend
+                    .download_model(&cfg, cancel, on_progress)
+                    .await;
+
+                // Refresh disk status outside DaemonInner lock.
+                let current_cfg = {
+                    shared_task
+                        .inner
+                        .lock()
+                        .expect("daemon state lock poisoned")
+                        .config
+                        .clone()
+                };
+                let refreshed = match &res {
+                    Ok(st)
+                        if current_cfg.effective_parakeet_model_dir()
+                            == cfg.effective_parakeet_model_dir() =>
+                    {
+                        st.clone()
+                    }
+                    _ => shared_task.backend.model_status(&current_cfg),
+                };
+
+                let (final_status, toast) = {
+                    let mut inner = shared_task
+                        .inner
+                        .lock()
+                        .expect("daemon state lock poisoned");
+                    inner.model_download_cancel = None;
+                    let mut model = refreshed;
+                    model.downloading = false;
+                    let toast = match res {
+                        Ok(_) => {
+                            model.error = None;
+                            (
+                                "info",
+                                "Parakeet model ready",
+                                "Offline model downloaded".to_string(),
+                            )
+                        }
+                        Err(VoxError::Cancelled) => {
+                            model.error = None;
+                            (
+                                "info",
+                                "Download cancelled",
+                                "Parakeet model download cancelled".to_string(),
+                            )
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            model.error = Some(msg.clone());
+                            ("error", "Model download failed", msg)
+                        }
+                    };
+                    inner.status.model = model;
+                    (inner.status.clone(), toast)
+                };
+
+                shared_task.broadcast_model_progress(final_status.model.clone());
+                shared_task.broadcast_state(final_status);
+                shared_task.emit_toast(toast.0, toast.1, &toast.2);
+            });
+
+            IpcResponse::Status(status)
+        }
+
+        IpcRequest::ModelCancelDownload => {
+            let cancel_tok = {
+                let inner = shared.inner.lock().expect("daemon state lock poisoned");
+                inner.model_download_cancel.clone()
+            };
+            if let Some(tok) = cancel_tok {
+                tok.cancel();
+                IpcResponse::Ok {
+                    message: "Cancelled model download".to_string(),
+                }
+            } else {
+                IpcResponse::Ok {
+                    message: "No active model download".to_string(),
+                }
+            }
+        }
+
+        IpcRequest::ModelDelete => {
+            enum DeleteGuard {
+                BusyTranscribing,
+                BusyDownloading(Option<CancellationToken>),
+                Proceed(Box<Config>),
+            }
+
+            let action = {
+                let inner = shared.inner.lock().expect("daemon state lock poisoned");
+                if inner.status.state == DaemonStateKind::Transcribing
+                    && inner.config.provider == SttProvider::Parakeet
+                {
+                    DeleteGuard::BusyTranscribing
+                } else if inner.status.model.downloading {
+                    DeleteGuard::BusyDownloading(inner.model_download_cancel.clone())
+                } else {
+                    DeleteGuard::Proceed(Box::new(inner.config.clone()))
+                }
+            };
+
+            match action {
+                DeleteGuard::BusyTranscribing => IpcResponse::Error {
+                    message: "Cannot delete Parakeet model while transcription is in progress"
+                        .to_string(),
+                },
+                DeleteGuard::BusyDownloading(tok) => {
+                    if let Some(cancel) = tok {
+                        cancel.cancel();
+                    }
+                    IpcResponse::Error {
+                        message:
+                            "Model download in progress — cancelled download; retry delete once stopped"
+                                .to_string(),
+                    }
+                }
+                DeleteGuard::Proceed(cfg) => {
+                    shared.backend.unload_model();
+                    if let Err(err) = shared.backend.delete_model(&cfg) {
+                        return IpcResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                    let refreshed = shared.backend.model_status(&cfg);
+                    let status = {
+                        let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                        if !inner.status.model.downloading {
+                            inner.status.model = refreshed;
+                        }
+                        inner.status.clone()
+                    };
+                    shared.broadcast_model_progress(status.model.clone());
+                    shared.broadcast_state(status.clone());
+                    IpcResponse::Status(status)
+                }
+            }
+        }
 
         IpcRequest::Subscribe => IpcResponse::Ok {
             message: "subscribed".to_string(),

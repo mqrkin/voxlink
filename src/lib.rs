@@ -11,4 +11,5 @@ pub mod hotkey;
 pub mod inject;
 pub mod ipc;
 pub mod mic;
+pub mod parakeet;
 pub mod stt;

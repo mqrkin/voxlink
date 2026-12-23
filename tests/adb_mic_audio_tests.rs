@@ -392,6 +392,16 @@ fn prepare_upload_audio_rejects_short_keeps_small_and_compresses_large_wav() {
     assert_eq!(local_upload.mime, "audio/wav");
     assert!(!local_upload.cleanup_temp);
     assert_eq!(local_upload.path, large_wav);
+
+    // 5. Built-in offline Parakeet provider also bypasses Opus compression and keeps raw WAV
+    let parakeet_threshold =
+        voxlink::audio::upload_compress_threshold_for(voxlink::config::SttProvider::Parakeet);
+    assert_eq!(parakeet_threshold, u64::MAX);
+    let parakeet_upload =
+        voxlink::audio::prepare_upload_audio(&large_wav, parakeet_threshold).expect("parakeet wav");
+    assert_eq!(parakeet_upload.mime, "audio/wav");
+    assert!(!parakeet_upload.cleanup_temp);
+    assert_eq!(parakeet_upload.path, large_wav);
 }
 
 #[test]

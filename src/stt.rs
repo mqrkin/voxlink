@@ -71,6 +71,13 @@ impl SttClient {
     where
         F: Fn(&str) -> Option<String>,
     {
+        if config.provider == SttProvider::Parakeet {
+            return Err(VoxError::Config(
+                "SttProvider::Parakeet uses the built-in offline engine, not HTTP SttClient"
+                    .to_string(),
+            ));
+        }
+
         let api_key = config.resolve_api_key_with_env(env_get);
         if matches!(config.provider, SttProvider::Groq | SttProvider::OpenAi) && api_key.is_none() {
             return Err(VoxError::Config(format!(

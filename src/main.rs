@@ -1,3 +1,5 @@
+use std::io::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
@@ -5,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use voxlink::adb;
 use voxlink::audio;
-use voxlink::cli::{Cli, Command, HistoryCmd, MicCmd};
-use voxlink::config::Config;
+use voxlink::cli::{Cli, Command, HistoryCmd, MicCmd, ModelCmd};
+use voxlink::config::{Config, SttProvider};
 use voxlink::daemon::{self, DaemonOptions};
 use voxlink::error::VoxError;
 use voxlink::git_context::{self, DEFAULT_PROMPT_MAX_CHARS};
@@ -14,6 +16,7 @@ use voxlink::history::HistoryStore;
 use voxlink::inject;
 use voxlink::ipc::{self, IpcRequest, IpcResponse};
 use voxlink::mic::MicBridge;
+use voxlink::parakeet::{self, ParakeetEngine};
 use voxlink::stt::{SttClient, SttRequest};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -285,17 +288,28 @@ async fn run() -> Result<(), VoxError> {
                 &cfg.custom_glossary,
                 DEFAULT_PROMPT_MAX_CHARS,
             );
-            let client = SttClient::new(&cfg)?;
-            let res = client
-                .transcribe(
-                    SttRequest {
-                        audio: upload,
-                        prompt: ctx.prompt,
-                        language: cfg.language,
-                    },
-                    CancellationToken::new(),
-                )
-                .await?;
+            let req = SttRequest {
+                audio: upload,
+                prompt: ctx.prompt,
+                language: cfg.language.clone(),
+            };
+            let res = if cfg.provider == SttProvider::Parakeet {
+                let model_dir = cfg.effective_parakeet_model_dir();
+                let glossary = cfg.custom_glossary.clone();
+                tokio::task::spawn_blocking(move || {
+                    ParakeetEngine::default().transcribe(
+                        &model_dir,
+                        req,
+                        &glossary,
+                        CancellationToken::new(),
+                    )
+                })
+                .await
+                .map_err(|err| VoxError::Audio(format!("Parakeet worker join error: {err}")))??
+            } else {
+                let client = SttClient::new(&cfg)?;
+                client.transcribe(req, CancellationToken::new()).await?
+            };
             if res.dropped_as_silence {
                 println!("[{}ms] (silence)", res.latency_ms);
             } else {
@@ -303,6 +317,107 @@ async fn run() -> Result<(), VoxError> {
             }
             Ok(())
         }
+
+        Command::Model { cmd } => match cmd {
+            ModelCmd::Status => {
+                let model =
+                    match ipc::send_request(&socket_path, IpcRequest::Status, IPC_TIMEOUT).await {
+                        Ok(IpcResponse::Status(st)) => st.model,
+                        _ => parakeet::inspect_model_dir(&cfg.effective_parakeet_model_dir()),
+                    };
+                println!("Model: parakeet-tdt-0.6b-v3-int8");
+                println!("Installed: {}", if model.installed { "yes" } else { "no" });
+                println!("Directory: {}", model.model_dir.display());
+                println!(
+                    "Size: {} / {} bytes",
+                    model.bytes_on_disk, model.total_bytes
+                );
+                if model.downloading {
+                    let pct = model
+                        .downloaded_bytes
+                        .saturating_mul(100)
+                        .checked_div(model.total_bytes)
+                        .unwrap_or(0)
+                        .min(100);
+                    println!("Downloading: {pct}%");
+                }
+                if let Some(err) = model.error.as_deref() {
+                    println!("Error: {err}");
+                }
+                Ok(())
+            }
+
+            ModelCmd::Download => {
+                if let Ok(IpcResponse::Status(st)) =
+                    ipc::send_request(&socket_path, IpcRequest::Status, IPC_TIMEOUT).await
+                    && st.model.downloading
+                {
+                    return Err(VoxError::Ipc(
+                        "Parakeet model download is already running in daemon".to_string(),
+                    ));
+                }
+
+                let shutdown = CancellationToken::new();
+                let sig_shutdown = shutdown.clone();
+                let sig_task = tokio::spawn(async move {
+                    wait_for_shutdown_signal().await;
+                    sig_shutdown.cancel();
+                });
+
+                let model_dir = cfg.effective_parakeet_model_dir();
+                let last_pct = AtomicU64::new(u64::MAX);
+                let dl_res = parakeet::download_model(&model_dir, shutdown, move |done, total| {
+                    let pct = done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100);
+                    let prev = last_pct.swap(pct, Ordering::Relaxed);
+                    if prev != pct {
+                        let done_mib = done as f64 / (1024.0 * 1024.0);
+                        let total_mib = total as f64 / (1024.0 * 1024.0);
+                        eprint!(
+                            "\rDownloading Parakeet model: {pct:3}% ({done_mib:.1} / {total_mib:.1} MiB)"
+                        );
+                        let _ = std::io::stderr().flush();
+                    }
+                })
+                .await;
+                sig_task.abort();
+                eprintln!();
+
+                let st = dl_res?;
+                println!(
+                    "Downloaded Parakeet model to {} ({} bytes)",
+                    st.model_dir.display(),
+                    st.bytes_on_disk
+                );
+                let _ =
+                    ipc::send_request(&socket_path, IpcRequest::ReloadConfig, IPC_TIMEOUT).await;
+                Ok(())
+            }
+
+            ModelCmd::Delete => {
+                match ipc::send_request(&socket_path, IpcRequest::ModelDelete, IPC_TIMEOUT).await {
+                    Ok(IpcResponse::Status(st)) => {
+                        println!("Deleted Parakeet model in {}", st.model.model_dir.display());
+                        Ok(())
+                    }
+                    Ok(IpcResponse::Ok { message }) => {
+                        println!("{message}");
+                        Ok(())
+                    }
+                    Ok(IpcResponse::Error { message }) => Err(VoxError::Ipc(message)),
+                    Ok(other) => Err(VoxError::Ipc(format!("unexpected IPC response: {other:?}"))),
+                    Err(_) => {
+                        let model_dir = cfg.effective_parakeet_model_dir();
+                        let freed = parakeet::delete_model_dir(&model_dir)?;
+                        println!("Deleted Parakeet model ({freed} bytes freed)");
+                        Ok(())
+                    }
+                }
+            }
+        },
 
         Command::Gui(args) => voxlink::gui::run_gui(args),
     }

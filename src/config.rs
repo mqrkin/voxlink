@@ -18,6 +18,7 @@ pub enum SttProvider {
     Groq,
     OpenAi,
     Local,
+    Parakeet,
 }
 
 impl SttProvider {
@@ -26,6 +27,7 @@ impl SttProvider {
             Self::Groq => "groq",
             Self::OpenAi => "openai",
             Self::Local => "local",
+            Self::Parakeet => "parakeet",
         }
     }
 
@@ -34,6 +36,7 @@ impl SttProvider {
             Self::Groq => "https://api.groq.com/openai/v1/audio/transcriptions",
             Self::OpenAi => "https://api.openai.com/v1/audio/transcriptions",
             Self::Local => "http://127.0.0.1:8178/inference",
+            Self::Parakeet => "",
         }
     }
 
@@ -42,6 +45,7 @@ impl SttProvider {
             Self::Groq => "whisper-large-v3-turbo",
             Self::OpenAi => "gpt-4o-mini-transcribe",
             Self::Local => "whisper-1",
+            Self::Parakeet => "parakeet-tdt-0.6b-v3-int8",
         }
     }
 
@@ -49,7 +53,7 @@ impl SttProvider {
         match self {
             Self::Groq => Some("GROQ_API_KEY"),
             Self::OpenAi => Some("OPENAI_API_KEY"),
-            Self::Local => None,
+            Self::Local | Self::Parakeet => None,
         }
     }
 }
@@ -136,6 +140,7 @@ pub struct Config {
     pub provider: SttProvider,
     pub api_key: String,
     pub endpoint_url: Option<String>,
+    pub parakeet_model_dir: Option<String>,
     pub model: String,
     pub language: String,
     pub custom_glossary: Vec<String>,
@@ -157,6 +162,7 @@ impl Default for Config {
             provider: SttProvider::Groq,
             api_key: String::new(),
             endpoint_url: None,
+            parakeet_model_dir: None,
             model: SttProvider::Groq.default_model().to_string(),
             language: "en".to_string(),
             custom_glossary: Vec::new(),
@@ -180,6 +186,7 @@ impl fmt::Debug for Config {
             .field("provider", &self.provider)
             .field("api_key", &"[REDACTED]")
             .field("endpoint_url", &self.endpoint_url)
+            .field("parakeet_model_dir", &self.parakeet_model_dir)
             .field("model", &self.model)
             .field("language", &self.language)
             .field("custom_glossary", &self.custom_glossary)
@@ -265,6 +272,15 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.provider.default_endpoint())
+    }
+
+    pub fn effective_parakeet_model_dir(&self) -> PathBuf {
+        self.parakeet_model_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::parakeet::default_model_dir)
     }
 
     pub fn resolve_api_key(&self) -> Option<String> {

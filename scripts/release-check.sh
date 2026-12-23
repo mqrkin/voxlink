@@ -11,10 +11,10 @@ Usage: scripts/release-check.sh [--allow-dirty] [--skip-release-build]
 Pre-public release gate for VoxLink:
   1. Verify clean git working tree (unless --allow-dirty)
   2. Scan public repo files for secret tokens and non-generic /home/<user>/ paths
-  3. Run cargo fmt --check and cargo clippy --all-targets -- -D warnings
-  4. Run full headless cargo test suite
+  3. Run cargo fmt --check and dual-feature cargo clippy --all-targets -- -D warnings
+  4. Run full headless cargo test suite plus --no-default-features parakeet_model_tests
   5. Validate systemd/voxlink.service with systemd-analyze (if available)
-  6. Build release binary (--locked), print byte size, and ensure no libGLX.so linkage (unless --skip-release-build)
+  6. Build release binary (--locked), print byte size, and ensure no libGLX.so or external libonnxruntime.so linkage (unless --skip-release-build)
 EOF
 }
 
@@ -81,10 +81,13 @@ echo "OK: zero secrets or non-generic /home/<user>/ paths"
 echo "==> [3/6] Format & Clippy checks"
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --no-default-features --all-targets -- -D warnings
 
 echo "==> [4/6] Headless test suite"
 WAYLAND_DISPLAY= DISPLAY= VOXLINK_NO_NOTIFY=1 VOXLINK_NO_HOTKEY=1 \
-  timeout -k 5 120 cargo test
+  timeout -k 5 180 cargo test
+WAYLAND_DISPLAY= DISPLAY= VOXLINK_NO_NOTIFY=1 VOXLINK_NO_HOTKEY=1 \
+  timeout -k 5 90 cargo test --no-default-features --test parakeet_model_tests
 
 echo "==> [5/6] Systemd user unit verification"
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -112,6 +115,12 @@ if [ "$SKIP_RELEASE_BUILD" -eq 0 ]; then
     exit 1
   fi
   echo "OK: zero libGLX.so linkage"
+  if printf '%s\n' "$ldd_out" | grep -q 'libonnxruntime\.so'; then
+    echo "ERROR: release binary must not dynamically link against libonnxruntime.so:" >&2
+    printf '%s\n' "$ldd_out" | grep 'libonnxruntime\.so' >&2
+    exit 1
+  fi
+  echo "OK: zero external libonnxruntime.so linkage"
 else
   echo "SKIP: --skip-release-build set"
 fi

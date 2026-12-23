@@ -100,6 +100,9 @@ pub enum GuiAction {
     CopyText(String),
     ToggleTheme,
     ChangeUiLang(UiLang),
+    DownloadModel,
+    CancelModelDownload,
+    DeleteModel,
 }
 
 pub struct GuiState {
@@ -123,6 +126,7 @@ pub struct GuiState {
     pub history: Vec<HistoryEntry>,
     pub history_query: String,
     pub confirm_clear_history: bool,
+    pub confirm_delete_model: bool,
     pub config: Config,
     pub endpoint_input: String,
     pub glossary_input: String,
@@ -168,6 +172,7 @@ impl GuiState {
                 active_branch: None,
                 provider,
                 hotkey: initial_hotkey,
+                model: crate::parakeet::ModelStatus::default(),
             },
             rms_samples: VecDeque::from(vec![0.0_f32; WAVEFORM_BARS]),
             current_rms_db: -60.0,
@@ -184,6 +189,7 @@ impl GuiState {
             history: Vec::new(),
             history_query: String::new(),
             confirm_clear_history: false,
+            confirm_delete_model: false,
             config,
             endpoint_input,
             glossary_input,
@@ -316,6 +322,7 @@ impl GuiState {
                 devices_grabbed: 1,
                 error: None,
             },
+            model: crate::parakeet::ModelStatus::default(),
         };
 
         state.context = GitContext {
@@ -594,7 +601,7 @@ fn render_sidebar(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut GuiSt
                         .color(palette.fg),
                 );
                 ui.label(
-                    RichText::new("v0.1.0 · PipeWire")
+                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), " · PipeWire"))
                         .size(11.0)
                         .color(palette.muted_fg),
                 );
@@ -1481,6 +1488,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                             (SttProvider::Groq, "Groq"),
                             (SttProvider::OpenAi, "OpenAI"),
                             (SttProvider::Local, t.local_whisper_server),
+                            (SttProvider::Parakeet, t.parakeet_offline),
                         ] {
                             let selected = state.config.provider == prov;
                             let resp = if selected {
@@ -1491,66 +1499,71 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                             if resp.clicked() && !selected {
                                 state.config.provider = prov;
                                 state.config.model = prov.default_model().to_string();
+                                state.confirm_delete_model = false;
                                 state.settings_dirty = true;
                             }
                         }
                     });
 
                     ui.add_space(10.0);
-                    ui.label(RichText::new(t.api_key).size(12.0).color(palette.muted_fg));
-                    ui.horizontal(|ui| {
-                        let toggle_lbl = if state.reveal_api_key { t.hide } else { t.show };
-                        let toggle_galley = ui.painter().layout_no_wrap(
-                            toggle_lbl.to_string(),
-                            egui::FontId::proportional(13.0),
-                            palette.fg,
+                    if state.config.provider == SttProvider::Parakeet {
+                        render_parakeet_model_panel(ui, palette, t, state);
+                    } else {
+                        ui.label(RichText::new(t.api_key).size(12.0).color(palette.muted_fg));
+                        ui.horizontal(|ui| {
+                            let toggle_lbl = if state.reveal_api_key { t.hide } else { t.show };
+                            let toggle_galley = ui.painter().layout_no_wrap(
+                                toggle_lbl.to_string(),
+                                egui::FontId::proportional(13.0),
+                                palette.fg,
+                            );
+                            let toggle_btn_w =
+                                toggle_galley.size().x + ui.spacing().button_padding.x * 2.0 + 4.0;
+                            let field_w =
+                                (ui.available_width() - toggle_btn_w - ui.spacing().item_spacing.x)
+                                    .max(100.0);
+                            let resp = ui.add_sized(
+                                [field_w, 32.0],
+                                TextEdit::singleline(&mut state.config.api_key)
+                                    .password(!state.reveal_api_key)
+                                    .hint_text(t.api_key_hint),
+                            );
+                            if resp.changed() {
+                                state.settings_dirty = true;
+                            }
+                            if outline_button(ui, palette, toggle_lbl).clicked() {
+                                state.reveal_api_key = !state.reveal_api_key;
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(t.custom_endpoint)
+                                .size(12.0)
+                                .color(palette.muted_fg),
                         );
-                        let toggle_btn_w =
-                            toggle_galley.size().x + ui.spacing().button_padding.x * 2.0 + 4.0;
-                        let field_w =
-                            (ui.available_width() - toggle_btn_w - ui.spacing().item_spacing.x)
-                                .max(100.0);
-                        let resp = ui.add_sized(
-                            [field_w, 32.0],
-                            TextEdit::singleline(&mut state.config.api_key)
-                                .password(!state.reveal_api_key)
-                                .hint_text(t.api_key_hint),
-                        );
-                        if resp.changed() {
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                TextEdit::singleline(&mut state.endpoint_input)
+                                    .hint_text(state.config.provider.default_endpoint()),
+                            )
+                            .changed()
+                        {
                             state.settings_dirty = true;
                         }
-                        if outline_button(ui, palette, toggle_lbl).clicked() {
-                            state.reveal_api_key = !state.reveal_api_key;
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(t.model).size(12.0).color(palette.muted_fg));
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                TextEdit::singleline(&mut state.config.model),
+                            )
+                            .changed()
+                        {
+                            state.settings_dirty = true;
                         }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(t.custom_endpoint)
-                            .size(12.0)
-                            .color(palette.muted_fg),
-                    );
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            TextEdit::singleline(&mut state.endpoint_input)
-                                .hint_text(state.config.provider.default_endpoint()),
-                        )
-                        .changed()
-                    {
-                        state.settings_dirty = true;
-                    }
-
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(t.model).size(12.0).color(palette.muted_fg));
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            TextEdit::singleline(&mut state.config.model),
-                        )
-                        .changed()
-                    {
-                        state.settings_dirty = true;
                     }
 
                     ui.add_space(8.0);
@@ -2100,6 +2113,147 @@ fn format_hotkey_footer_hint(cfg: &Config, lang: UiLang, t: &Strings) -> String 
     }
 }
 
+fn render_parakeet_model_panel(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut GuiState) {
+    if !state.status.model.installed || state.status.model.downloading {
+        state.confirm_delete_model = false;
+    }
+
+    let model = state.status.model.clone();
+    let default_total: u64 = crate::parakeet::MODEL_FILES
+        .iter()
+        .map(|f| f.expected_bytes)
+        .sum();
+    let effective_total = if model.total_bytes > 0 {
+        model.total_bytes
+    } else {
+        default_total
+    };
+    let total_mb = effective_total.div_ceil(1_048_576);
+
+    let (badge_label, badge_tone) = if model.downloading {
+        (t.model_downloading, BadgeTone::Warning)
+    } else if model.installed {
+        (t.model_installed, BadgeTone::Success)
+    } else {
+        (t.model_not_downloaded, BadgeTone::Neutral)
+    };
+
+    Frame::new()
+        .fill(palette.muted_bg)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            let panel_w = ui.available_width();
+            ui.set_width(panel_w);
+            ui.set_max_width(panel_w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new(SttProvider::Parakeet.default_model())
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(palette.fg),
+                );
+                ui.label(
+                    RichText::new(format!("~{total_mb} MB"))
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.muted_fg),
+                );
+                status_badge(ui, palette, badge_label, badge_tone);
+            });
+
+            ui.add_space(8.0);
+
+            if model.downloading {
+                let total = model.total_bytes;
+                let dl = model.downloaded_bytes;
+                let fraction = if total > 0 {
+                    (dl as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dl_mb = dl / 1_048_576;
+                let denom_mb = if total > 0 {
+                    total.div_ceil(1_048_576)
+                } else {
+                    total_mb
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(ui.available_width())
+                        .desired_height(8.0)
+                        .fill(palette.amber),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(format!("{dl_mb} / {denom_mb} MB"))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.muted_fg),
+                    );
+                    if outline_button(ui, palette, t.cancel).clicked() {
+                        state.pending_actions.push(GuiAction::CancelModelDownload);
+                    }
+                });
+            } else if !model.installed {
+                ui.label(
+                    RichText::new(t.parakeet_no_api_key_note)
+                        .size(11.5)
+                        .color(palette.muted_fg),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if primary_button(ui, palette, t.download_model).clicked() {
+                        state.pending_actions.push(GuiAction::DownloadModel);
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if state.confirm_delete_model {
+                        if destructive_button(ui, palette, t.confirm_delete_model).clicked() {
+                            state.confirm_delete_model = false;
+                            state.pending_actions.push(GuiAction::DeleteModel);
+                        }
+                        if outline_button(ui, palette, t.cancel).clicked() {
+                            state.confirm_delete_model = false;
+                        }
+                    } else if outline_button(ui, palette, t.delete_model).clicked() {
+                        state.confirm_delete_model = true;
+                    }
+                });
+            }
+
+            if let Some(err) = model.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(11.5).color(palette.rose));
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t.parakeet_hotwords_note)
+                    .size(11.5)
+                    .color(palette.muted_fg),
+            );
+
+            if state.config.language.trim().eq_ignore_ascii_case("zh") {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t.parakeet_zh_unsupported_hint)
+                        .size(11.5)
+                        .color(palette.amber),
+                );
+            }
+        });
+}
+
 fn format_hotkey_button_hint(cfg: &Config, lang: UiLang, t: &Strings) -> String {
     match cfg.hotkey_mode {
         HotkeyMode::Hold => format!(
@@ -2245,6 +2399,57 @@ mod tests {
                 render_hud_ui(ui, &mut hud_state);
             });
             assert!(hud_shapes > 5, "expected HUD shapes for {lang:?}");
+        }
+    }
+
+    #[test]
+    fn parakeet_settings_renders_all_model_states_including_zero_total_without_nan() {
+        let states = [
+            crate::parakeet::ModelStatus {
+                installed: false,
+                downloading: false,
+                total_bytes: 660_024_212,
+                ..Default::default()
+            },
+            crate::parakeet::ModelStatus {
+                installed: false,
+                downloading: true,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                ..Default::default()
+            },
+            crate::parakeet::ModelStatus {
+                installed: false,
+                downloading: true,
+                downloaded_bytes: 300_000_000,
+                total_bytes: 660_024_212,
+                ..Default::default()
+            },
+            crate::parakeet::ModelStatus {
+                installed: true,
+                downloading: false,
+                bytes_on_disk: 660_024_212,
+                total_bytes: 660_024_212,
+                downloaded_bytes: 660_024_212,
+                error: Some("previous network timeout".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        for model in states {
+            let mut state = GuiState::demo_fixture(ThemeMode::Dark);
+            state.tab = GuiTab::Settings;
+            state.config.provider = SttProvider::Parakeet;
+            state.config.model = SttProvider::Parakeet.default_model().to_string();
+            state.config.language = "zh".to_string();
+            state.status.provider = SttProvider::Parakeet;
+            state.status.model = model;
+            state.confirm_delete_model = state.status.model.installed;
+
+            let shapes = run_headless_passes([860.0, 560.0], |ui| {
+                render_main_ui(ui, &mut state);
+            });
+            assert!(shapes > 10);
         }
     }
 }

@@ -421,7 +421,7 @@ impl HotkeyStateMachine {
 }
 
 enum EngineControl {
-    UpdateConfig(Config),
+    UpdateConfig(Box<Config>),
     Shutdown,
 }
 
@@ -479,7 +479,9 @@ impl HotkeyEngineHandle {
     }
 
     pub fn update_config(&self, cfg: Config) {
-        let _ = self.ctrl_tx.send(EngineControl::UpdateConfig(cfg));
+        let _ = self
+            .ctrl_tx
+            .send(EngineControl::UpdateConfig(Box::new(cfg)));
         self.wake();
     }
 
@@ -607,7 +609,7 @@ fn run_hotkey_thread(
                     should_exit = true;
                 }
                 EngineControl::UpdateConfig(new_cfg) => {
-                    app_cfg = new_cfg;
+                    app_cfg = *new_cfg;
                     reconfigure_runtime(
                         &app_cfg,
                         &mut grabbed,

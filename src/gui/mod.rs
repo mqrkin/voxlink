@@ -21,6 +21,7 @@ use crate::gui::views::{BannerMessage, GuiAction, render_hud_ui, render_main_ui}
 use crate::gui::widgets::BadgeTone;
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::ipc::{self, DaemonEvent, EventSubscription, IpcRequest, IpcResponse};
+use crate::parakeet::ModelStatus;
 
 pub use views::{GuiState, GuiTab};
 
@@ -64,6 +65,7 @@ enum WorkerUpdate {
         db: f32,
     },
     DictationDone(HistoryEntry),
+    ModelProgress(ModelStatus),
     Banner(BannerMessage),
 }
 
@@ -116,6 +118,9 @@ impl GuiIpcClient {
                     state.status.last_latency_ms = Some(entry.latency_ms);
                     state.history.retain(|h| h.id != entry.id);
                     state.history.insert(0, entry);
+                }
+                WorkerUpdate::ModelProgress(model) => {
+                    state.status.model = model;
                 }
                 WorkerUpdate::Banner(banner) => {
                     state.banner = Some(banner);
@@ -420,6 +425,7 @@ fn forward_daemon_event(ev: DaemonEvent, send: &(impl Fn(WorkerUpdate) + ?Sized)
         DaemonEvent::StateChanged(st) => send(WorkerUpdate::Status(st)),
         DaemonEvent::RmsLevel { rms, db } => send(WorkerUpdate::Rms { rms, db }),
         DaemonEvent::DictationDone(entry) => send(WorkerUpdate::DictationDone(entry)),
+        DaemonEvent::ModelProgress(model) => send(WorkerUpdate::ModelProgress(model)),
         DaemonEvent::Toast { level, title, body } => {
             let tone = match level.as_str() {
                 "error" => BadgeTone::Danger,
@@ -700,6 +706,30 @@ async fn handle_worker_command(
                         }
                     },
                 }
+            }
+            GuiAction::DownloadModel => {
+                apply_ipc_result(
+                    ipc::send_request(socket_path, IpcRequest::ModelDownload, IPC_REQ_TIMEOUT)
+                        .await,
+                    send,
+                );
+            }
+            GuiAction::CancelModelDownload => {
+                apply_ipc_result(
+                    ipc::send_request(
+                        socket_path,
+                        IpcRequest::ModelCancelDownload,
+                        IPC_REQ_TIMEOUT,
+                    )
+                    .await,
+                    send,
+                );
+            }
+            GuiAction::DeleteModel => {
+                apply_ipc_result(
+                    ipc::send_request(socket_path, IpcRequest::ModelDelete, IPC_REQ_TIMEOUT).await,
+                    send,
+                );
             }
             GuiAction::RegenerateQr
             | GuiAction::SaveConfig

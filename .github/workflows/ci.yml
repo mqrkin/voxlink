@@ -45,6 +45,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Run Clippy (--no-default-features)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
       - name: Run unit tests (skipping live PipeWire daemon test in headless CI)
         run: cargo test --lib -- --skip mic::tests::mic_bridge_teardown_releases_virtual_mic_ownership_for_replacement
 
@@ -53,7 +56,11 @@ jobs:
           cargo test \
             --test config_history_tests \
             --test git_context_tests \
-            --test stt_mock_tests
+            --test stt_mock_tests \
+            --test parakeet_model_tests
+
+      - name: Run no-default-features Parakeet stub tests
+        run: cargo test --no-default-features --test parakeet_model_tests
 
       - name: Run daemon IPC & Wayland paste tests
         run: cargo test --test inject_daemon_ipc_tests

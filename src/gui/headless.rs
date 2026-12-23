@@ -11,7 +11,7 @@ use std::time::Duration;
 use egui::{Pos2, RawInput, Rect, vec2};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor, wgpu};
 
-use crate::config::{ThemeMode, UiLang};
+use crate::config::{SttProvider, ThemeMode, UiLang};
 use crate::error::VoxError;
 use crate::gui::theme::Palette;
 use crate::gui::views::{GuiState, GuiTab, render_hud_ui, render_main_ui};
@@ -120,6 +120,31 @@ pub fn render_tab_screenshot(
     state.tab = tab;
     state.ui_lang = ui_lang;
     state.config.ui_language = ui_lang;
+    let palette = Palette::for_mode(theme);
+    let rgba = render_single_frame(&device, &queue, 1120, 720, palette.bg, |ui| {
+        render_main_ui(ui, &mut state);
+    })?;
+    write_png(out_path, 1120, 720, &rgba)
+}
+
+pub fn render_parakeet_settings_screenshot(
+    out_path: &Path,
+    theme: ThemeMode,
+    ui_lang: UiLang,
+    model: crate::parakeet::ModelStatus,
+) -> Result<(), VoxError> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (device, queue) = init_headless_wgpu()?;
+    let mut state = GuiState::demo_fixture(theme);
+    state.tab = GuiTab::Settings;
+    state.ui_lang = ui_lang;
+    state.config.ui_language = ui_lang;
+    state.config.provider = SttProvider::Parakeet;
+    state.config.model = SttProvider::Parakeet.default_model().to_string();
+    state.status.provider = SttProvider::Parakeet;
+    state.status.model = model;
     let palette = Palette::for_mode(theme);
     let rgba = render_single_frame(&device, &queue, 1120, 720, palette.bg, |ui| {
         render_main_ui(ui, &mut state);

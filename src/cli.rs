@@ -39,6 +39,11 @@ pub enum Command {
     Context,
     /// Transcribe a local WAV/audio file for diagnostics
     TestAudio { path: PathBuf },
+    /// Manage offline Parakeet speech-to-text model
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
+    },
 }
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
@@ -83,4 +88,14 @@ pub enum HistoryCmd {
     Delete { id: i64 },
     /// Delete all dictation history entries
     Clear,
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum ModelCmd {
+    /// Show offline Parakeet model status and disk usage
+    Status,
+    /// Download and verify offline Parakeet INT8 model files
+    Download,
+    /// Delete downloaded offline Parakeet model files
+    Delete,
 }

@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
@@ -24,6 +24,7 @@ use voxlink::gui::{GuiIpcClient, GuiIpcConfig, GuiState, GuiTab};
 use voxlink::history::{HistoryStore, NewEntry};
 use voxlink::inject::{CompositorKind, FocusedWindow, PasteShortcut};
 use voxlink::mic::MicStatus;
+use voxlink::parakeet::ModelStatus;
 use voxlink::stt::{SttRequest, SttResult};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -232,6 +233,113 @@ fn all_six_locales_and_four_tabs_fit_min_inner_width_860px_without_overflow() {
     );
 }
 
+#[test]
+fn all_six_locales_parakeet_settings_fit_860px_without_overflow() {
+    use voxlink::config::UiLang;
+
+    let scenarios: [(&str, ModelStatus, &str, bool); 4] = [
+        (
+            "not-downloaded",
+            ModelStatus {
+                installed: false,
+                total_bytes: 660_024_212,
+                ..Default::default()
+            },
+            "en",
+            false,
+        ),
+        (
+            "downloading-45pct",
+            ModelStatus {
+                installed: false,
+                downloading: true,
+                downloaded_bytes: 297_010_895,
+                total_bytes: 660_024_212,
+                ..Default::default()
+            },
+            "en",
+            false,
+        ),
+        (
+            "installed",
+            ModelStatus {
+                installed: true,
+                bytes_on_disk: 660_024_212,
+                total_bytes: 660_024_212,
+                downloaded_bytes: 660_024_212,
+                ..Default::default()
+            },
+            "en",
+            false,
+        ),
+        (
+            "installed-zh-confirm-delete",
+            ModelStatus {
+                installed: true,
+                bytes_on_disk: 660_024_212,
+                total_bytes: 660_024_212,
+                downloaded_bytes: 660_024_212,
+                ..Default::default()
+            },
+            "zh",
+            true,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+
+    for lang in UiLang::ALL {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for (label, model, dictation_lang, confirm_delete) in &scenarios {
+                let ctx = egui::Context::default();
+                let mut state = GuiState::demo_fixture(theme);
+                state.tab = GuiTab::Settings;
+                state.ui_lang = lang;
+                state.config.ui_language = lang;
+                state.config.provider = SttProvider::Parakeet;
+                state.config.model = SttProvider::Parakeet.default_model().to_string();
+                state.config.language = (*dictation_lang).to_string();
+                state.status.provider = SttProvider::Parakeet;
+                state.status.model = model.clone();
+                state.confirm_delete_model = *confirm_delete;
+
+                let mut max_shape_right = 0.0_f32;
+                for _ in 0..3 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(860.0, 560.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| render_main_ui(ui, &mut state));
+                    max_shape_right = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| {
+                            let rect = cs.shape.visual_bounding_rect();
+                            rect.is_finite().then_some(rect.right())
+                        })
+                        .fold(0.0_f32, f32::max);
+                    out.textures_delta.clear();
+                }
+
+                if max_shape_right > 860.5 {
+                    failures.push(format!(
+                        "{lang:?}/{theme:?}/{label}: right={max_shape_right:.1} > 860.5"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "860px horizontal overflow in Parakeet Settings detected:\n{}",
+        failures.join("\n")
+    );
+}
+
 // --- Live GUI <-> Daemon IPC Worker Behavioral Tests ---
 
 struct TempGuiEnv {
@@ -279,6 +387,8 @@ struct GuiFakeBackendState {
     mic_start_delay: Duration,
     mic_start_fail: AtomicBool,
     rec_started: Notify,
+    model_installed: AtomicBool,
+    download_delay: Mutex<Duration>,
 }
 
 struct GuiFakeBackend {
@@ -467,6 +577,67 @@ impl DaemonBackend for GuiFakeBackend {
                 fallback_hardware_source: None,
             })
         })
+    }
+
+    fn model_status(&self, cfg: &Config) -> ModelStatus {
+        let installed = self.inner.model_installed.load(Ordering::SeqCst);
+        let total = 660_024_212;
+        ModelStatus {
+            installed,
+            model_dir: cfg.effective_parakeet_model_dir(),
+            bytes_on_disk: if installed { total } else { 0 },
+            total_bytes: total,
+            downloading: false,
+            downloaded_bytes: if installed { total } else { 0 },
+            error: None,
+        }
+    }
+
+    fn download_model<'a>(
+        &'a self,
+        cfg: &'a Config,
+        cancel: CancellationToken,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ModelStatus, VoxError>> + Send + 'a>,
+    > {
+        let delay = *self
+            .inner
+            .download_delay
+            .lock()
+            .expect("download_delay lock poisoned");
+        let inner = Arc::clone(&self.inner);
+        let model_dir = cfg.effective_parakeet_model_dir();
+        Box::pin(async move {
+            let total = 660_024_212_u64;
+            on_progress(300_000_000, total);
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(VoxError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(VoxError::Cancelled);
+            }
+            on_progress(total, total);
+            inner.model_installed.store(true, Ordering::SeqCst);
+            Ok(ModelStatus {
+                installed: true,
+                model_dir,
+                bytes_on_disk: total,
+                total_bytes: total,
+                downloading: false,
+                downloaded_bytes: total,
+                error: None,
+            })
+        })
+    }
+
+    fn delete_model(&self, _cfg: &Config) -> Result<u64, VoxError> {
+        let was_installed = self.inner.model_installed.swap(false, Ordering::SeqCst);
+        Ok(if was_installed { 660_024_212 } else { 0 })
     }
 }
 
@@ -883,6 +1054,7 @@ async fn slow_mic_start_does_not_block_live_events_or_cancel_and_reports_error_b
         mic_start_delay: Duration::from_millis(900),
         mic_start_fail: AtomicBool::new(true),
         rec_started: Notify::new(),
+        ..Default::default()
     });
     let shutdown = CancellationToken::new();
     let daemon_task = tokio::spawn(run_daemon(
@@ -1062,6 +1234,193 @@ async fn corrupt_socket_response_marks_daemon_offline_with_banner_without_panic(
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gui_ipc_model_download_streams_progress_and_handles_cancel() {
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        model: SttProvider::Parakeet.default_model().to_string(),
+        theme: ThemeMode::Dark,
+        ..Config::default()
+    };
+    let env = TempGuiEnv::new("model-progress", &cfg);
+
+    let backend_state = Arc::new(GuiFakeBackendState {
+        download_delay: Mutex::new(Duration::from_millis(120)),
+        ..Default::default()
+    });
+    let backend = Arc::new(GuiFakeBackend::new(Arc::clone(&backend_state)));
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(backend),
+        notify_enabled: false,
+    };
+    let daemon_task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+
+    let mut state = GuiState::new(cfg);
+    let ipc = GuiIpcClient::spawn(env.ipc_config(), egui::Context::default());
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.daemon_online && !s.status.model.installed && !s.status.model.downloading
+        })
+        .await,
+        "GUI must connect to daemon and observe initial not-downloaded model status"
+    );
+
+    // 1. Trigger download and observe live ModelProgress streaming, then completion.
+    state.pending_actions.push(GuiAction::DownloadModel);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.status.model.downloading && s.status.model.downloaded_bytes >= 300_000_000
+        })
+        .await,
+        "expected live DaemonEvent::ModelProgress update with downloaded_bytes > 0"
+    );
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            !s.status.model.downloading && s.status.model.installed
+        })
+        .await,
+        "expected download completion to set installed=true and downloading=false"
+    );
+
+    // 2. Delete installed model via GuiAction::DeleteModel.
+    state.pending_actions.push(GuiAction::DeleteModel);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            !s.status.model.installed && !s.status.model.downloading
+        })
+        .await,
+        "expected GuiAction::DeleteModel to clear installed status"
+    );
+
+    // 3. Start a slow download and cancel mid-flight via GuiAction::CancelModelDownload.
+    *backend_state
+        .download_delay
+        .lock()
+        .expect("download_delay lock") = Duration::from_secs(5);
+    state.banner = None;
+    state.pending_actions.push(GuiAction::DownloadModel);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            s.status.model.downloading && s.status.model.downloaded_bytes > 0
+        })
+        .await,
+        "expected slow download to enter downloading state with progress"
+    );
+
+    state.pending_actions.push(GuiAction::CancelModelDownload);
+    ipc.dispatch_actions(&mut state);
+
+    assert!(
+        poll_until(&ipc, &mut state, Duration::from_secs(3), |s| {
+            !s.status.model.downloading && !s.status.model.installed
+        })
+        .await,
+        "expected CancelModelDownload to cleanly return to downloading=false"
+    );
+    assert!(
+        state.daemon_online,
+        "daemon must stay connected after cancel"
+    );
+    assert!(
+        state.status.model.error.is_none(),
+        "cancel must not surface a model error: {:?}",
+        state.status.model.error
+    );
+    assert!(
+        state
+            .banner
+            .as_ref()
+            .is_none_or(|b| b.tone != BadgeTone::Danger),
+        "cancel must not produce a Danger banner: {:?}",
+        state.banner
+    );
+
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
+}
+
+#[test]
+fn offscreen_wgpu_renders_parakeet_settings_cleanly() {
+    use voxlink::config::UiLang;
+    use voxlink::gui::headless::render_parakeet_settings_screenshot;
+
+    let env_dir = std::env::var_os("VOXLINK_TEST_I18N_SHOT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (out_dir, cleanup) = match env_dir {
+        Some(dir) => {
+            fs::create_dir_all(&dir).expect("create VOXLINK_TEST_I18N_SHOT_DIR");
+            (dir, false)
+        }
+        None => (make_temp_dir("parakeet-shot"), true),
+    };
+
+    let path = out_dir.join("settings-parakeet-dark.png");
+    let model = ModelStatus {
+        installed: false,
+        model_dir: voxlink::parakeet::default_model_dir(),
+        bytes_on_disk: 0,
+        total_bytes: 660_024_212,
+        downloading: false,
+        downloaded_bytes: 0,
+        error: None,
+    };
+
+    render_parakeet_settings_screenshot(&path, ThemeMode::Dark, UiLang::En, model)
+        .expect("offscreen parakeet settings render must succeed");
+
+    let meta = fs::metadata(&path).expect("rendered parakeet png metadata");
+    assert!(
+        meta.len() > 5_000,
+        "settings-parakeet-dark.png unexpectedly tiny: {}",
+        meta.len()
+    );
+
+    let file = File::open(&path).expect("open rendered parakeet png");
+    let decoder = png::Decoder::new(BufReader::new(file));
+    let mut reader = decoder.read_info().expect("decode png header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("buffer size")];
+    let info = reader.next_frame(&mut buf).expect("decode png pixels");
+    assert_eq!(
+        info.width, 1120,
+        "width mismatch for settings-parakeet-dark.png"
+    );
+    assert_eq!(
+        info.height, 720,
+        "height mismatch for settings-parakeet-dark.png"
+    );
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+
+    let mut unique_rgb: HashSet<(u8, u8, u8)> = HashSet::new();
+    for px in buf[..info.buffer_size()].as_chunks::<4>().0 {
+        unique_rgb.insert((px[0], px[1], px[2]));
+    }
+    assert!(
+        unique_rgb.len() > 20,
+        "settings-parakeet-dark.png has too few unique RGB colors ({})",
+        unique_rgb.len()
+    );
+
+    if cleanup {
+        let _ = fs::remove_dir_all(&out_dir);
+    }
 }
 
 #[test]

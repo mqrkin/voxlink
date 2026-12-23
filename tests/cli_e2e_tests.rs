@@ -426,3 +426,73 @@ fn fresh_user_daemon_lifecycle_ipc_roundtrip_and_clean_sigterm_shutdown() {
         env.socket_path.display()
     );
 }
+
+#[test]
+fn fresh_user_model_status_delete_and_missing_parakeet_test_audio_fail_cleanly() {
+    let env = CleanRoomEnv::new("parakeet");
+
+    // Positive path: clean sandbox reports model metadata as not yet installed.
+    let status = env
+        .cmd()
+        .args(["model", "status"])
+        .output()
+        .expect("run voxlink model status");
+    assert!(
+        status.status.success(),
+        "model status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_out.contains("parakeet-tdt-0.6b-v3-int8"),
+        "stdout: {status_out}"
+    );
+    assert!(status_out.contains("Installed: no"), "stdout: {status_out}");
+
+    // Positive path: deleting from an empty/missing model dir is idempotent.
+    let delete = env
+        .cmd()
+        .args(["model", "delete"])
+        .output()
+        .expect("run voxlink model delete");
+    assert!(
+        delete.status.success(),
+        "model delete failed: {}",
+        String::from_utf8_lossy(&delete.stderr)
+    );
+
+    // Negative path: test-audio with Parakeet selected and no model installed fails cleanly.
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        language: "en".to_string(),
+        ..Config::default()
+    };
+    cfg.save(&env.config_path())
+        .expect("save sandbox config.toml");
+
+    let wav_path = env.root.join("parakeet-missing.wav");
+    write_sine_wav(&wav_path, 2);
+
+    let err_out = env
+        .cmd()
+        .args(["test-audio"])
+        .arg(&wav_path)
+        .current_dir(&env.home)
+        .output()
+        .expect("run voxlink test-audio with missing parakeet model");
+    assert!(
+        !err_out.status.success(),
+        "test-audio unexpectedly succeeded without Parakeet model"
+    );
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    #[cfg(feature = "parakeet")]
+    assert!(
+        stderr.contains("voxlink model download"),
+        "stderr: {stderr}"
+    );
+    #[cfg(not(feature = "parakeet"))]
+    assert!(
+        stderr.contains("built without the 'parakeet' feature"),
+        "stderr: {stderr}"
+    );
+}

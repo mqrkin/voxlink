@@ -4,6 +4,19 @@ All notable changes to `voxlink` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-23
+
+### Added
+- **Built-in Offline Parakeet STT (`parakeet-rs 0.5.0`)**: Default-enabled `parakeet` Cargo feature embedding statically linked ONNX Runtime (`ort 2.0.0-rc.15`, zero external `libonnxruntime.so`) for CPU-only, zero-API-key transcription with NVIDIA Parakeet TDT 0.6B v3 INT8 (`parakeet-tdt-0.6b-v3-int8`, 25 European languages).
+- **TurboBias Git-Context Hotword Boosting**: Extracts technical identifiers from `SttRequest.prompt` and `Config.custom_glossary` (`MAX_HOTWORDS = 80`) and applies `ParakeetTDT::set_hotwords` without changing the `SttRequest` contract.
+- **Streaming SHA-256 Model Downloader & CLI (`voxlink model status|download|delete`)**: Downloads the 3-file INT8 snapshot (`encoder-model.int8.onnx`, `decoder_joint-model.int8.onnx`, `vocab.txt`, `660,024,212` bytes / `~629.5 MiB`) using atomic `.part` files, streaming SHA-256 verification, mid-download cancellation, skip-valid resume, and targeted deletion.
+- **Daemon Lazy Engine Lifecycle & Model IPC**: Adds `ModelDownload`, `ModelCancelDownload`, `ModelDelete`, and `DaemonEvent::ModelProgress` plus `#[serde(default)] pub model: ModelStatus` on `DaemonStatus`, serializes single-flight downloads, loads `ParakeetTDT` lazily on first use, and unloads immediately on provider switch (`ReloadConfig`) or model deletion.
+- **GUI Parakeet Provider Card & 6-Locale i18n**: Adds the `Parakeet Offline` selector and Offline Model card (status badge, size, live download progress bar + Cancel, Download / Delete actions, 25-language / non-blocking `ZH` hint, Git-hotwords note) translated across `EN`, `ES`, `DE`, `RU`, `FR`, and `ZH`.
+- **Dual-Feature CI & Release Gate**: Updates `.github/workflows/ci.yml` and `scripts/release-check.sh` to check `--no-default-features` slim cloud-only builds, run `parakeet_model_tests` under both feature modes, and reject dynamic `libonnxruntime.so` linkage on release binaries.
+
+### Fixed
+- **Lazy ONNX Runtime Environment Initialization**: Passes a lazily initialized process-wide `parakeet_rs::ort::init().build()` environment via `ExecutionConfig::with_environment` so `ParakeetTDT::from_pretrained` succeeds on real CPU inference and survives unload/reload cycles cleanly.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

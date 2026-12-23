@@ -699,3 +699,18 @@ async fn stt_handles_missing_segments_whitespace_only_and_six_script_utf8() {
         "expected language=zh multipart field, got: {body_str}"
     );
 }
+
+#[test]
+fn stt_client_rejects_parakeet_provider_cleanly() {
+    let cfg = Config {
+        provider: SttProvider::Parakeet,
+        ..Config::default()
+    };
+
+    let err = SttClient::new_with_env(&cfg, |_| None)
+        .expect_err("HTTP SttClient must reject SttProvider::Parakeet");
+    assert!(
+        matches!(err, VoxError::Config(ref msg) if msg.contains("Parakeet")),
+        "expected VoxError::Config mentioning Parakeet, got: {err:?}"
+    );
+}

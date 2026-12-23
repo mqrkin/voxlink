@@ -10,7 +10,7 @@ Turn any Android phone into a wireless Linux PipeWire microphone (zero Android a
 - **Git-aware dictation for coding agents**: Resolves the focused terminal window's PID (walking shells and `tmux` panes) to extract the current Git repo, branch, modified filenames, and `Cargo.toml` / `package.json` identifiers into a bounded (`<= 700` char) Whisper vocabulary prompt so technical terms are transcribed accurately.
 - **Global `evdev`/`uinput` Push-to-Talk & Toggle hotkey engine**: Built-in low-level keyboard listener supporting **Hold** (with configurable `hold_threshold_ms` and short-tap/rollover pass-through so normal typing like `` ` `` or layout symbols still works), **Toggle**, or **Disabled** (compositor keybind-only) modes.
 - **Fast hotkey loop (`<15 ms` IPC)**: A persistent local Unix-socket daemon (`$XDG_RUNTIME_DIR/voxlink/daemon.sock`) serializes `toggle`, `record-start`, `record-stop`, and `cancel` events with monotonic session IDs and cancellation tokens — no duplicate recorders, no stale paste into the wrong window.
-- **Multi-backend STT**: Works with **Groq** (`whisper-large-v3-turbo`), **OpenAI** (`gpt-4o-mini-transcribe`), or a self-hosted local **`whisper-server`** endpoint. Filters `no_speech_prob >= 0.85` silence and common RU/EN Whisper hallucinations.
+- **Multi-backend & native offline STT**: Works offline out of the box with built-in **Parakeet Offline** (`parakeet-tdt-0.6b-v3-int8`, `~630 MiB` one-time download, 25 European languages, CPU-only, zero API key, TurboBias Git hotwords), or with **Groq** (`whisper-large-v3-turbo`), **OpenAI** (`gpt-4o-mini-transcribe`), or a self-hosted local **`whisper-server`** endpoint. Filters `no_speech_prob >= 0.85` silence and common RU/EN Whisper hallucinations.
 - **Cross-compositor Wayland paste**: Detects the focused window on **Niri**, **Hyprland**, and **Sway**, copies via `wl-copy`, and pastes layout-independently with `Ctrl+Shift+V` in terminals or `Ctrl+V` in GUI apps (`wtype`, with optional `ydotool` fallback).
 - **Lightweight native `egui` GUI + floating HUD**: Optional Vulkan/Wayland (`eframe`/`wgpu`) interface in shadcn-inspired Zinc Dark and Light themes with 6-language UI i18n (`EN`, `ES`, `DE`, `RU`, `FR`, `ZH` with lazy CJK font loading), dictation language presets (`EN`, `ES`, `DE`, `RU`, `FR`, `ZH`, `Auto`), live RMS waveform, Android QR + 6-digit pairing, searchable SQLite dictation history, and Settings.
 
@@ -29,7 +29,7 @@ Turn any Android phone into a wireless Linux PipeWire microphone (zero Android a
           ^                                  +-----------------------------------------------+
           | wl-copy + wtype                  |            voxlink daemon (Unix IPC)          |
           | Ctrl+Shift+V / Ctrl+V            |  State: Idle | Connecting | Rec | Transcribe  |
-          +--------------------------------- |  Git Context -> STT HTTP -> SQLite History    |
+          +--------------------------------- |  Git Context -> Parakeet / HTTP STT -> SQLite |
                                              +-----------------------+-----------------------+
                                                                      ^
                                                                      | live RMS + state events
@@ -66,6 +66,12 @@ Or install directly with Cargo:
 cargo install --path .
 ```
 
+For a slim cloud-only binary without `parakeet-rs` / ONNX Runtime:
+
+```bash
+cargo build --release --no-default-features
+```
+
 ### Configure STT provider
 
 Set an API key via environment variable or `~/.config/voxlink/config.toml` (auto-created with `0600` permissions):
@@ -77,9 +83,10 @@ export GROQ_API_KEY="your-key-here"
 Example `~/.config/voxlink/config.toml`:
 
 ```toml
-provider = "groq" # "groq" | "openai" | "local"
+provider = "groq" # "groq" | "openai" | "local" | "parakeet"
 api_key = ""      # optional if GROQ_API_KEY / OPENAI_API_KEY / VOXLINK_API_KEY is set
 model = "whisper-large-v3-turbo"
+# parakeet_model_dir = "/path/to/parakeet-tdt-0.6b-v3-int8" # optional override
 language = "en"    # "en" | "es" | "de" | "ru" | "fr" | "zh" | "auto" (or any ISO-639-1 code)
 ui_language = "en" # "en" | "es" | "de" | "ru" | "fr" | "zh"
 custom_glossary = ["PipeWire", "Wayland", "voxlink"]
@@ -202,9 +209,12 @@ System Settings -> Shortcuts -> Add New -> Command or Script:
 
 | Provider | Config value | Default endpoint | Default model | API key env var |
 | --- | --- | --- | --- | --- |
+| Parakeet Offline | `parakeet` | Built-in CPU ONNX (offline) | `parakeet-tdt-0.6b-v3-int8` (`~630 MiB` download) | none (zero API key) |
 | Groq | `groq` | `https://api.groq.com/openai/v1/audio/transcriptions` | `whisper-large-v3-turbo` | `GROQ_API_KEY` |
 | OpenAI | `openai` | `https://api.openai.com/v1/audio/transcriptions` | `gpt-4o-mini-transcribe` | `OPENAI_API_KEY` |
 | Local `whisper-server` | `local` | `http://127.0.0.1:8178/inference` | `whisper-1` | none (optional `VOXLINK_API_KEY`) |
+
+`Parakeet Offline` covers 25 European languages (including `en`, `es`, `de`, `ru`, and `fr`; Chinese `zh` is not supported by Parakeet v3, so use `groq`, `openai`, or `local` for `zh`), boosts Git-context hotwords via TurboBias, downloads with SHA-256 verification (`voxlink model download` or Settings), and unloads automatically when switching to another provider.
 
 `VOXLINK_API_KEY` overrides provider-specific environment variables and `config.toml`. Override `endpoint_url` in `config.toml` to target any OpenAI-compatible or `whisper.cpp` server.
 
@@ -225,22 +235,24 @@ voxlink gui --screenshot <dir>             Render headless offscreen PNGs (Dark/
 voxlink history list [-q query] [-l limit] Search or list SQLite dictation history
 voxlink history delete <id> | clear        Delete one or all history entries
 voxlink context                            Inspect Git context extracted for focused window
+voxlink model status|download|delete       Inspect, download (SHA-256 verified), or remove Parakeet INT8 model
 voxlink test-audio <path>                  Transcribe a local audio file for diagnostics
 ```
 
 ## Privacy & Security
 
-- **Zero telemetry**: VoxLink makes zero background analytics or update requests. Audio is sent only to the STT endpoint you explicitly configure (or stays 100% offline with `provider = "local"`).
+- **Zero telemetry**: VoxLink makes zero background analytics or update requests. Audio is sent only to the STT endpoint you explicitly configure (or stays 100% offline with `provider = "parakeet"` or `provider = "local"`).
 - **Strict secret permissions**: `~/.config/voxlink/` is created with mode `0700` and `config.toml` is written atomically with mode `0600`.
 - **Zero argv or log leakage**: API keys are passed strictly via HTTP `Authorization: Bearer` headers, never on command lines (`/proc/<pid>/cmdline`), never stored in SQLite history, and redacted in `Debug` output and error messages.
 - **Process isolation**: VoxLink manages only its own child `scrcpy` PID and its own PipeWire virtual mic (`voxlink_mic`); it never kills unrelated `scrcpy` sessions.
 
-## Measured Footprint (Linux `x86_64`, Release Build)
+## Measured Footprint (Linux `x86_64`, Release Build, v0.1.1)
 
-- Release binary (`strip = "symbols"`, `lto = "thin"`): **30.0 MiB** (`31,405,104` bytes; single binary including `eframe`/`wgpu`, bundled SQLite, and `rustls`)
-- Idle daemon resident memory (`VmRSS`): **11.4 MB** (`11,420 kB`)
-- Local Unix-socket IPC round-trip (`status`): **0.04 ms** raw socket median (**2.33 ms** full CLI invocation median over 7 runs)
-- Automated test suite: **99 passed, 0 failed** (unit, PipeWire virtual mic/audio, config/SQLite history, Git context, mock STT HTTP, compositor paste/daemon IPC, offscreen `wgpu` 6-locale GUI, and clean-room fresh-user CLI E2E)
+- Release binary (`strip = "symbols"`, `lto = "thin"`, default `parakeet` feature): **55.0 MiB** (`57,708,808` bytes; single binary including `eframe`/`wgpu`, statically linked ONNX Runtime, bundled SQLite, and `rustls`; zero `libGLX.so` and zero external `libonnxruntime.so`)
+- Offline Parakeet CPU inference (`voxlink test-audio` on `1.43 s` 16 kHz English speech `Front_Center.wav`): **101 ms** (release build; **151 ms** debug build; model loads lazily on first Parakeet use and unloads when switching providers)
+- Idle daemon resident memory (`VmRSS`, v0.1.0 baseline without Parakeet loaded): **11.4 MB** (`11,420 kB`)
+- Local Unix-socket IPC round-trip (`status`, v0.1.0 baseline): **0.04 ms** raw socket median (**2.33 ms** full CLI invocation median over 7 runs)
+- Automated test suite: **115 passed, 0 failed** with default features (unit, PipeWire virtual mic/audio, config/SQLite history, Git context, mock STT HTTP, Parakeet downloader/engine, compositor paste/daemon IPC, offscreen `wgpu` 6-locale GUI, and clean-room fresh-user CLI E2E), plus **10 passed, 0 failed** `--no-default-features` checks (`parakeet_model_tests` + `cli_e2e_tests`)
 
 ## License
 

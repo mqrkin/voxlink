@@ -21,10 +21,10 @@ pub const MIN_UPLOAD_WAV_BYTES: u64 = 8_000;
 pub const DEFAULT_COMPRESS_THRESHOLD_BYTES: u64 = 500_000;
 
 /// Returns the WAV compression threshold for a given STT provider.
-/// Local `whisper-server` runs over loopback and rejects Opus `.ogg` unless started with `--convert`.
+/// Local `whisper-server` and built-in offline `Parakeet` consume raw WAV directly without Opus transcoding.
 pub fn upload_compress_threshold_for(provider: SttProvider) -> u64 {
     match provider {
-        SttProvider::Local => u64::MAX,
+        SttProvider::Local | SttProvider::Parakeet => u64::MAX,
         SttProvider::Groq | SttProvider::OpenAi => DEFAULT_COMPRESS_THRESHOLD_BYTES,
     }
 }
