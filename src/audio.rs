@@ -451,6 +451,7 @@ impl PreRollTap {
         let task_state = Arc::clone(&state);
         let task_alive = Arc::clone(&alive);
         let task_shutdown = shutdown.clone();
+        let task_source = source_name.to_string();
 
         let reader_task = tokio::spawn(async move {
             let mut read_buf = [0u8; 2048];
@@ -463,7 +464,14 @@ impl PreRollTap {
                     _ = task_shutdown.cancelled() => break,
                     res = stdout.read(&mut read_buf) => {
                         match res {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => {
+                                tracing::warn!("preroll pw-record reached EOF on '{task_source}'");
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!("preroll pw-record read error on '{task_source}': {err}");
+                                break;
+                            }
                             Ok(n) => {
                                 decoded.clear();
                                 decode_le_i16_stream(&read_buf[..n], &mut carry, &mut decoded);

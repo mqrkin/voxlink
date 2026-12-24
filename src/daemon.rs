@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +30,9 @@ const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MAX_REQ_LINE_BYTES: u64 = 256 * 1024;
 const STALE_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
+const MIC_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MIC_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
+const MIC_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +128,12 @@ pub trait DaemonBackend: Send + Sync {
     fn extract_context(&self, win: &FocusedWindow, glossary: &[String]) -> GitContext;
 
     fn mic_status<'a>(&'a self, cfg: &'a Config) -> BoxFuture<'a, MicStatus>;
+
+    /// Fast health probe (~4 ms) returning `Some(true)` if the managed virtual mic
+    /// is actively streaming, `Some(false)` if it dropped, or `None` if unsupported.
+    fn probe_mic_alive<'a>(&'a self, _cfg: &'a Config) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async { None })
+    }
 
     fn ensure_mic_source<'a>(
         &'a self,
@@ -230,6 +239,27 @@ impl RealDaemonBackend {
     }
 }
 
+async fn start_mic_bridge_with_preferred(
+    explicit_target: Option<&str>,
+    preferred_device: Option<&str>,
+    mic_name: &str,
+) -> Result<MicBridge, VoxError> {
+    if let Some(target) = explicit_target.map(str::trim).filter(|s| !s.is_empty()) {
+        return MicBridge::start(Some(target), mic_name).await;
+    }
+    if let Some(pref) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+        match MicBridge::start(Some(pref), mic_name).await {
+            Ok(bridge) => return Ok(bridge),
+            Err(err) => {
+                tracing::warn!(
+                    "preferred device '{pref}' unavailable ({err}); falling back to auto-discovery"
+                );
+            }
+        }
+    }
+    MicBridge::start(None, mic_name).await
+}
+
 async fn teardown_bridge(slot: &mut Option<MicBridge>) {
     if let Some(mut old) = slot.take() {
         let _ = old.teardown().await;
@@ -276,6 +306,24 @@ impl DaemonBackend for RealDaemonBackend {
         })
     }
 
+    fn probe_mic_alive<'a>(&'a self, cfg: &'a Config) -> BoxFuture<'a, Option<bool>> {
+        let mic_name = cfg.virtual_mic_name.clone();
+        Box::pin(async move {
+            // Never stall IPC status behind a slow MicStart/MicStop/reconnect.
+            let Ok(mut guard) = self.bridge.try_lock() else {
+                return None;
+            };
+            let streaming = match guard.as_mut() {
+                Some(bridge) => bridge.is_streaming_fast().await,
+                None => false,
+            };
+            if streaming {
+                self.ensure_preroll(&mic_name);
+            }
+            Some(streaming)
+        })
+    }
+
     fn ensure_mic_source<'a>(
         &'a self,
         cfg: &'a Config,
@@ -308,10 +356,12 @@ impl DaemonBackend for RealDaemonBackend {
                 return Err(VoxError::Cancelled);
             }
 
+            let preferred = cfg.preferred_device.clone();
+
             let start_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(VoxError::Cancelled),
-                res = MicBridge::start(None, &mic_name) => res,
+                res = start_mic_bridge_with_preferred(None, preferred.as_deref(), &mic_name) => res,
             };
 
             match start_res {
@@ -320,7 +370,8 @@ impl DaemonBackend for RealDaemonBackend {
                     self.ensure_preroll(&mic_name);
                     Ok(mic_name)
                 }
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!("virtual mic start failed for '{mic_name}': {err}");
                     drop(guard);
                     if cancel.is_cancelled() {
                         return Err(VoxError::Cancelled);
@@ -428,7 +479,12 @@ impl DaemonBackend for RealDaemonBackend {
             }
             self.stop_preroll();
             teardown_bridge(&mut guard).await;
-            let mut bridge = MicBridge::start(target.as_deref(), &mic_name).await?;
+            let mut bridge = start_mic_bridge_with_preferred(
+                target.as_deref(),
+                cfg.preferred_device.as_deref(),
+                &mic_name,
+            )
+            .await?;
             let status = bridge.status().await;
             *guard = Some(bridge);
             self.ensure_preroll(&mic_name);
@@ -489,6 +545,10 @@ pub struct DaemonOptions {
     pub history_path: PathBuf,
     pub backend: Option<Arc<dyn DaemonBackend>>,
     pub notify_enabled: bool,
+    /// Optional override for the background mic watchdog poll interval.
+    /// Defaults to `Some(5s)` for real daemon runs (`backend: None`); custom test backends
+    /// leave it `None` unless explicitly testing watchdog recovery.
+    pub mic_watchdog_interval: Option<Duration>,
 }
 
 impl DaemonOptions {
@@ -499,6 +559,7 @@ impl DaemonOptions {
             history_path: HistoryStore::default_path(),
             backend: None,
             notify_enabled: !notifications_suppressed_by_env(),
+            mic_watchdog_interval: Some(MIC_WATCHDOG_POLL_INTERVAL),
         }
     }
 }
@@ -509,6 +570,8 @@ struct DaemonInner {
     active_cancel: Option<CancellationToken>,
     active_stop: Option<CancellationToken>,
     model_download_cancel: Option<CancellationToken>,
+    mic_manually_stopped: bool,
+    mic_warmup_cancel: Option<CancellationToken>,
 }
 
 struct DaemonShared {
@@ -520,6 +583,7 @@ struct DaemonShared {
     work_dir: PathBuf,
     notify_enabled: bool,
     hotkey_handle: Mutex<Option<HotkeyEngineHandle>>,
+    mic_wake: Arc<Notify>,
 }
 
 impl DaemonShared {
@@ -602,6 +666,8 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
             active_cancel: None,
             active_stop: None,
             model_download_cancel: None,
+            mic_manually_stopped: false,
+            mic_warmup_cancel: None,
         }),
         history: Mutex::new(history),
         backend,
@@ -610,6 +676,7 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
         work_dir,
         notify_enabled: opts.notify_enabled && !notifications_suppressed_by_env(),
         hotkey_handle: Mutex::new(None),
+        mic_wake: Arc::new(Notify::new()),
     });
 
     // Enable native evdev/uinput global hotkey engine only for real daemon runs (never grab host keyboard in tests).
@@ -667,37 +734,18 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
                 }
             }
         });
+    }
 
-        // Proactively warm up the Android virtual mic + pre-roll tap on daemon boot so the
-        // very first dictation starts at 0 ms instead of cold-launching scrcpy on key press.
-        let shared_for_warmup = Arc::clone(&shared);
-        let shutdown_for_warmup = shutdown.clone();
+    // Decoupled from VOXLINK_NO_HOTKEY so headless/no-hotkey daemons still warm up and
+    // self-heal dropped Wi-Fi ADB/scrcpy links (and tests can opt in with a fast interval).
+    let watchdog_interval = opts
+        .mic_watchdog_interval
+        .or_else(|| (!custom_backend).then_some(MIC_WATCHDOG_POLL_INTERVAL));
+    if let Some(poll_interval) = watchdog_interval {
+        let shared_for_watchdog = Arc::clone(&shared);
+        let shutdown_for_watchdog = shutdown.clone();
         tokio::spawn(async move {
-            let cfg = {
-                let inner = shared_for_warmup
-                    .inner
-                    .lock()
-                    .expect("daemon state lock poisoned");
-                inner.config.clone()
-            };
-            if shared_for_warmup
-                .backend
-                .ensure_mic_source(&cfg, shutdown_for_warmup.clone())
-                .await
-                .is_ok()
-                && !shutdown_for_warmup.is_cancelled()
-            {
-                let mic = shared_for_warmup.backend.mic_status(&cfg).await;
-                let st = {
-                    let mut inner = shared_for_warmup
-                        .inner
-                        .lock()
-                        .expect("daemon state lock poisoned");
-                    inner.status.mic = mic;
-                    inner.status.clone()
-                };
-                shared_for_warmup.broadcast_state(st);
-            }
+            run_mic_watchdog(shared_for_watchdog, shutdown_for_watchdog, poll_interval).await;
         });
     }
 
@@ -955,7 +1003,35 @@ async fn write_json_line<T: Serialize>(
 
 async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcResponse {
     match req {
-        IpcRequest::Status => IpcResponse::Status(shared.snapshot()),
+        IpcRequest::Status => {
+            let (should_probe, cfg) = {
+                let inner = shared.inner.lock().expect("daemon state lock poisoned");
+                (
+                    inner.status.state == DaemonStateKind::Idle && inner.status.mic.active,
+                    inner.config.clone(),
+                )
+            };
+            if should_probe
+                && shared.backend.probe_mic_alive(&cfg).await == Some(false)
+            {
+                let updated = {
+                    let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    if inner.status.state == DaemonStateKind::Idle && inner.status.mic.active {
+                        inner.status.mic.active = false;
+                        inner.status.mic.scrcpy_pid = None;
+                        Some(inner.status.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(st) = updated {
+                    tracing::warn!("virtual mic bridge found dead on status check; waking watchdog");
+                    shared.broadcast_state(st);
+                    shared.mic_wake.notify_one();
+                }
+            }
+            IpcResponse::Status(shared.snapshot())
+        }
 
         IpcRequest::Toggle => handle_toggle(shared),
 
@@ -966,18 +1042,31 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
         IpcRequest::Cancel => handle_cancel(shared),
 
         IpcRequest::MicStart { target } => {
+            let explicit_target = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let cfg = {
-                shared
-                    .inner
-                    .lock()
-                    .expect("daemon state lock poisoned")
-                    .config
-                    .clone()
+                let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                inner.mic_manually_stopped = false;
+                if let Some(tok) = inner.mic_warmup_cancel.take() {
+                    tok.cancel();
+                }
+                inner.config.clone()
             };
             match shared.backend.start_mic(&cfg, target).await {
                 Ok(mic) => {
+                    if let Some(ref pref) = explicit_target
+                        && let Err(err) = persist_preferred_device(&shared.config_path, Some(pref))
+                    {
+                        tracing::warn!("failed to persist preferred_device '{pref}': {err}");
+                    }
                     let status = {
                         let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                        if let Some(pref) = explicit_target {
+                            inner.config.preferred_device = Some(pref);
+                        }
                         inner.status.mic = mic;
                         inner.status.clone()
                     };
@@ -992,12 +1081,12 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
 
         IpcRequest::MicStop => {
             let cfg = {
-                shared
-                    .inner
-                    .lock()
-                    .expect("daemon state lock poisoned")
-                    .config
-                    .clone()
+                let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                inner.mic_manually_stopped = true;
+                if let Some(tok) = inner.mic_warmup_cancel.take() {
+                    tok.cancel();
+                }
+                inner.config.clone()
             };
             match shared.backend.stop_mic(&cfg).await {
                 Ok(mic) => {
@@ -1321,6 +1410,7 @@ fn handle_record_start(shared: &Arc<DaemonShared>) -> IpcResponse {
         let session_id = inner.status.session_id;
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
+        inner.mic_manually_stopped = false;
         inner.status.state = DaemonStateKind::Connecting;
         inner.active_cancel = Some(cancel.clone());
         inner.active_stop = Some(stop.clone());
@@ -1377,7 +1467,13 @@ fn handle_record_stop(shared: &Arc<DaemonShared>) -> IpcResponse {
             shared.broadcast_state(status.clone());
             IpcResponse::Status(status)
         }
-        StopAction::CancelConnecting => handle_cancel(shared),
+        StopAction::CancelConnecting => {
+            let resp = handle_cancel(shared);
+            // Keep warming up the virtual mic in the background so a brief hold-release
+            // during cold reconnect doesn't leave the next press stuck in Connecting again.
+            shared.mic_wake.notify_one();
+            resp
+        }
         StopAction::Noop(status) => IpcResponse::Status(status),
     }
 }
@@ -1408,6 +1504,7 @@ fn handle_toggle(shared: &Arc<DaemonShared>) -> IpcResponse {
                 let session_id = inner.status.session_id;
                 let cancel = CancellationToken::new();
                 let stop = CancellationToken::new();
+                inner.mic_manually_stopped = false;
                 inner.status.state = DaemonStateKind::Connecting;
                 inner.active_cancel = Some(cancel.clone());
                 inner.active_stop = Some(stop.clone());
@@ -1889,7 +1986,188 @@ fn finish_session_idle(shared: &DaemonShared, session_id: u64, toast: Option<(&s
     }
 }
 
+async fn run_mic_watchdog(
+    shared: Arc<DaemonShared>,
+    shutdown: CancellationToken,
+    poll_interval: Duration,
+) {
+    let initial_backoff = poll_interval.min(MIC_RECONNECT_INITIAL_BACKOFF);
+    let max_backoff = (initial_backoff * 12).min(MIC_RECONNECT_MAX_BACKOFF);
+    let mut backoff = initial_backoff;
+    let mut next_reconnect_at = tokio::time::Instant::now();
+    let mut first_run = true;
+
+    loop {
+        if !first_run {
+            let woken = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = shared.mic_wake.notified() => true,
+                _ = tokio::time::sleep(poll_interval) => false,
+            };
+            if woken {
+                next_reconnect_at = tokio::time::Instant::now();
+                backoff = initial_backoff;
+            }
+        }
+        first_run = false;
+
+        let (skip, cfg, cached_active) = {
+            let inner = shared.inner.lock().expect("daemon state lock poisoned");
+            (
+                inner.status.state != DaemonStateKind::Idle || inner.mic_manually_stopped,
+                inner.config.clone(),
+                inner.status.mic.active,
+            )
+        };
+        if skip {
+            continue;
+        }
+
+        match shared.backend.probe_mic_alive(&cfg).await {
+            Some(true) => {
+                backoff = initial_backoff;
+                if !cached_active {
+                    let mic = shared.backend.mic_status(&cfg).await;
+                    let st = {
+                        let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                        if inner.status.mic != mic {
+                            inner.status.mic = mic;
+                            Some(inner.status.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(status) = st {
+                        shared.broadcast_state(status);
+                    }
+                }
+                continue;
+            }
+            None => continue,
+            Some(false) => {}
+        }
+
+        if cached_active {
+            tracing::warn!("virtual mic bridge dropped; marking idle and scheduling reconnect");
+            let st = {
+                let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                if inner.status.state == DaemonStateKind::Idle && inner.status.mic.active {
+                    inner.status.mic.active = false;
+                    inner.status.mic.scrcpy_pid = None;
+                    Some(inner.status.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(status) = st {
+                shared.broadcast_state(status);
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now < next_reconnect_at {
+            continue;
+        }
+
+        let warmup_cancel = shutdown.child_token();
+        {
+            let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+            if inner.status.state != DaemonStateKind::Idle || inner.mic_manually_stopped {
+                continue;
+            }
+            inner.mic_warmup_cancel = Some(warmup_cancel.clone());
+        }
+
+        let res = shared
+            .backend
+            .ensure_mic_source(&cfg, warmup_cancel.clone())
+            .await;
+
+        {
+            let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+            inner.mic_warmup_cancel = None;
+        }
+
+        if shutdown.is_cancelled() {
+            break;
+        }
+
+        match res {
+            Ok(source) if source == cfg.virtual_mic_name => {
+                let mic = shared.backend.mic_status(&cfg).await;
+                if mic.active {
+                    backoff = initial_backoff;
+                } else {
+                    next_reconnect_at = tokio::time::Instant::now() + backoff;
+                    backoff = (backoff * 2).min(max_backoff);
+                }
+                let should_publish = {
+                    let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    if !inner.mic_manually_stopped && inner.status.mic != mic {
+                        inner.status.mic = mic;
+                        Some(inner.status.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(st) = should_publish {
+                    shared.broadcast_state(st);
+                }
+            }
+            Ok(fallback_hw) => {
+                // Hardware mic fallback means the Android virtual mic bridge is still down;
+                // back off exponentially instead of entering a tight reconnect/broadcast storm.
+                tracing::warn!(
+                    "virtual mic unavailable (host fallback '{fallback_hw}'); retrying in {}s",
+                    backoff.as_secs()
+                );
+                let mic = shared.backend.mic_status(&cfg).await;
+                let should_publish = {
+                    let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    if !inner.mic_manually_stopped && inner.status.mic != mic {
+                        inner.status.mic = mic;
+                        Some(inner.status.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(st) = should_publish {
+                    shared.broadcast_state(st);
+                }
+                next_reconnect_at = tokio::time::Instant::now() + backoff;
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            Err(VoxError::Cancelled) => {
+                next_reconnect_at = tokio::time::Instant::now() + initial_backoff;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "virtual mic watchdog reconnect failed (retry in {}s): {err}",
+                    backoff.as_secs()
+                );
+                next_reconnect_at = tokio::time::Instant::now() + backoff;
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
+
+fn persist_preferred_device(config_path: &Path, device: Option<&str>) -> Result<(), VoxError> {
+    let mut on_disk = Config::load(config_path)?;
+    let next = device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if on_disk.preferred_device == next {
+        return Ok(());
+    }
+    on_disk.preferred_device = next;
+    on_disk.save(config_path)
+}
+
 fn finish_session_with_error(shared: &DaemonShared, session_id: u64, title: &str, body: &str) {
+    tracing::warn!(session_id, title, body, "dictation session failed");
     finish_session_idle(shared, session_id, Some(("error", title, body)));
 }
 

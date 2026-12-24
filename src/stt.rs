@@ -13,7 +13,13 @@ use crate::error::VoxError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_SPEECH_DROP_THRESHOLD: f32 = 0.85;
+const SHORT_HALLUCINATION_NO_SPEECH_THRESHOLD: f32 = 0.60;
 const MAX_ERR_BODY_CHARS: usize = 240;
+const MAX_WHISPER_PROMPT_CHARS: usize = 750;
+/// Whisper retains only the last ~224 BPE tokens of `prompt`; snake_case ASCII +
+/// multi-byte non-Latin scripts easily exceed 1 token per 2 chars, so keep non-Latin
+/// prompts well under 224 tokens so the leading script anchor is never truncated.
+const MAX_NON_LATIN_WHISPER_PROMPT_CHARS: usize = 360;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct SegmentProb {
@@ -144,9 +150,9 @@ impl SttClient {
             form = form.text("language", lang.to_string());
         }
 
-        let prompt = req.prompt.trim();
+        let prompt = format_whisper_prompt(&req.prompt, lang);
         if !prompt.is_empty() {
-            form = form.text("prompt", prompt.to_string());
+            form = form.text("prompt", prompt);
         }
 
         let mut builder = self.http.post(&self.endpoint).multipart(form);
@@ -197,7 +203,7 @@ impl SttClient {
         let latency_ms = started.elapsed().as_millis() as u64;
         let provider_label = self.provider.as_str().to_string();
 
-        match filter_transcript(&parsed.text, &parsed.segments) {
+        match filter_transcript_for_language(&parsed.text, &parsed.segments, lang) {
             Some(text) => Ok(SttResult {
                 text,
                 latency_ms,
@@ -230,24 +236,105 @@ pub fn response_format_for_model(model: &str) -> &'static str {
     }
 }
 
+/// Anchors the Whisper prompt in the target script at both start and tail for non-Latin
+/// languages (and caps total length well under Whisper's 224-token prompt window) so an
+/// all-ASCII glossary/git context never biases Whisper into Latin transliteration.
+pub fn format_whisper_prompt(raw_prompt: &str, language: &str) -> String {
+    let trimmed = raw_prompt.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let lang = language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+
+    let anchors = match lang.as_str() {
+        "ru" => Some(("Обычная русская речь. Термины: ", ". Продолжаем по-русски.")),
+        "uk" => Some(("Звичайна українська мова. Терміни: ", ". Продовжуємо українською.")),
+        "be" => Some(("Звычайная беларуская мова. Тэрміны: ", ". Працягваем па-беларуску.")),
+        "bg" => Some(("Обикновена българска реч. Термини: ", ". Продължаваме на български.")),
+        "kk" => Some(("Қалыпты қазақша сөйлеу. Терминдер: ", ". Қазақша жалғастырамыз.")),
+        "sr" => Some(("Обичан српски говор. Термини: ", ". Настављамо на српском.")),
+        "zh" => Some(("普通话语音转录。术语：", "。继续使用中文。")),
+        "ja" => Some(("日本語の音声認識。用語：", "。日本語で続けます。")),
+        "ko" => Some(("한국어 음성 인식. 용어: ", ". 한국어로 계속합니다.")),
+        "ar" => Some(("كلام عربي عادي. المصطلحات: ", ". نواصل بالعربية.")),
+        "he" => Some(("דיבור רגיל בעברית. מונחים: ", ". ממשיכים בעברית.")),
+        _ => None,
+    };
+
+    let Some((prefix, suffix)) = anchors else {
+        return truncate_chars(trimmed, MAX_WHISPER_PROMPT_CHARS);
+    };
+
+    if trimmed.starts_with(prefix) && trimmed.ends_with(suffix) {
+        return truncate_chars(trimmed, MAX_NON_LATIN_WHISPER_PROMPT_CHARS);
+    }
+
+    let budget = MAX_NON_LATIN_WHISPER_PROMPT_CHARS
+        .saturating_sub(prefix.chars().count() + suffix.chars().count());
+    let body = truncate_chars(trimmed, budget)
+        .trim_end_matches([',', '.', '。', ' ', '\t'])
+        .to_string();
+    if body.is_empty() {
+        return String::new();
+    }
+    format!("{prefix}{body}{suffix}")
+}
+
 pub fn filter_transcript(raw_text: &str, segments: &[SegmentProb]) -> Option<String> {
+    filter_transcript_for_language(raw_text, segments, "")
+}
+
+pub fn filter_transcript_for_language(
+    raw_text: &str,
+    segments: &[SegmentProb],
+    language: &str,
+) -> Option<String> {
     let normalized = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if normalized.is_empty() {
         return None;
     }
 
-    if !segments.is_empty() {
-        let min_no_speech = segments
-            .iter()
-            .map(|s| s.no_speech_prob)
-            .fold(f32::INFINITY, f32::min);
-        if min_no_speech >= NO_SPEECH_DROP_THRESHOLD {
-            return None;
-        }
+    let min_no_speech = if segments.is_empty() {
+        None
+    } else {
+        Some(
+            segments
+                .iter()
+                .map(|s| s.no_speech_prob)
+                .fold(f32::INFINITY, f32::min),
+        )
+    };
+
+    if min_no_speech.is_some_and(|p| p >= NO_SPEECH_DROP_THRESHOLD) {
+        return None;
     }
 
     if hallucination_regex().is_match(&normalized) {
+        return None;
+    }
+
+    let lang = language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let non_english = !lang.is_empty() && lang != "en" && lang != "auto";
+
+    // Whisper frequently emits stray English "Thank you" / "Bye" on brief silence even
+    // when language="ru" is explicitly forced.
+    if english_silence_hallucination_regex().is_match(&normalized)
+        && (non_english || min_no_speech.is_some_and(|p| p >= SHORT_HALLUCINATION_NO_SPEECH_THRESHOLD))
+    {
         return None;
     }
 
@@ -261,6 +348,14 @@ fn hallucination_regex() -> &'static Regex {
             r"(?i)^(?:субтитры\s+(?:сделал|создавал|добавил|подогнал|подготовил|сделаны)|редактор\s+субтитров|корректор\s+[а-яё]|.*dimatorzok.*|продолжение\s+следует[.…!\s]*$|спасибо\s+за\s+просмотр[.…!\s]*$|подписывайтесь\s+на\s+канал[.…!\s]*$|thank\s+you\s+for\s+watching[.…!\s]*$|thanks\s+for\s+watching[.…!\s]*$|please\s+subscribe(?:\s+to\s+(?:my|the)\s+channel)?[.…!\s]*$|subtitles\s+by\b)",
         )
         .expect("valid hallucination regex")
+    })
+}
+
+fn english_silence_hallucination_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:thank\s+you|thanks|you|bye(?:\s*[- ]\s*bye)?)[.…!\s]*$")
+            .expect("valid english silence hallucination regex")
     })
 }
 

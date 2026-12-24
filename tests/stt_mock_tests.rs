@@ -13,7 +13,8 @@ use voxlink::audio::UploadAudio;
 use voxlink::config::{Config, SttProvider};
 use voxlink::error::VoxError;
 use voxlink::stt::{
-    SegmentProb, SttClient, SttRequest, filter_transcript, response_format_for_model,
+    SegmentProb, SttClient, SttRequest, filter_transcript, filter_transcript_for_language,
+    format_whisper_prompt, response_format_for_model,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -200,7 +201,13 @@ async fn groq_provider_posts_multipart_with_bearer_and_parses_verbose_json() {
     let body_str = String::from_utf8_lossy(&captured.body);
     assert!(body_str.contains("name=\"model\"") && body_str.contains("whisper-large-v3-turbo"));
     assert!(body_str.contains("name=\"language\"") && body_str.contains("ru"));
-    assert!(body_str.contains("name=\"prompt\"") && body_str.contains("voxlink, PipeWire"));
+    assert!(
+        body_str.contains("name=\"prompt\"")
+            && body_str.contains(
+                "Обычная русская речь. Термины: voxlink, PipeWire. Продолжаем по-русски."
+            ),
+        "expected Cyrillic-anchored prompt on wire for ru, got: {body_str}"
+    );
     assert!(body_str.contains("name=\"response_format\"") && body_str.contains("verbose_json"));
     assert!(body_str.contains("name=\"file\""));
 }
@@ -712,5 +719,117 @@ fn stt_client_rejects_parakeet_provider_cleanly() {
     assert!(
         matches!(err, VoxError::Config(ref msg) if msg.contains("Parakeet")),
         "expected VoxError::Config mentioning Parakeet, got: {err:?}"
+    );
+}
+
+#[test]
+fn format_whisper_prompt_anchors_non_latin_scripts_and_keeps_latin_intact() {
+    let ru = format_whisper_prompt("agy, PipeWire, Wayland.", "ru");
+    assert_eq!(
+        ru,
+        "Обычная русская речь. Термины: agy, PipeWire, Wayland. Продолжаем по-русски."
+    );
+    assert!(!ru.contains(".."), "must never produce double dots: {ru}");
+    // Idempotent when called on an already-anchored prompt
+    assert_eq!(format_whisper_prompt(&ru, "ru"), ru);
+
+    let uk = format_whisper_prompt("PipeWire, Niri", "uk-UA");
+    assert!(uk.starts_with("Звичайна українська мова. Терміни: "));
+    assert!(uk.contains("PipeWire, Niri"));
+    assert!(uk.ends_with(". Продовжуємо українською."));
+
+    let zh = format_whisper_prompt("PipeWire。", "zh");
+    assert_eq!(zh, "普通话语音转录。术语：PipeWire。继续使用中文。");
+
+    assert_eq!(
+        format_whisper_prompt("agy, PipeWire", "en"),
+        "agy, PipeWire"
+    );
+    assert_eq!(
+        format_whisper_prompt("agy, PipeWire", "auto"),
+        "agy, PipeWire"
+    );
+    assert_eq!(format_whisper_prompt("   ", "ru"), "");
+
+    let huge = "snake_case_identifier_token, ".repeat(80);
+    let capped = format_whisper_prompt(&huge, "ru");
+    assert!(
+        capped.chars().count() <= 360,
+        "non-Latin prompt must stay well under Whisper 224-token window, got {} chars",
+        capped.chars().count()
+    );
+    assert!(capped.starts_with("Обычная русская речь. Термины: "));
+    assert!(capped.ends_with(". Продолжаем по-русски."));
+}
+
+#[tokio::test]
+async fn groq_drops_english_thank_you_hallucination_on_ru_over_http() {
+    let body = r#"{
+        "text": "Thank you.",
+        "segments": [{"no_speech_prob": 0.14}]
+    }"#
+    .to_string();
+    let (base_url, _cap_rx) =
+        spawn_mock_http_server("200 OK", "application/json", body, Duration::ZERO).await;
+
+    let cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "test-secret-ru-halluc".to_string(),
+        endpoint_url: Some(format!("{base_url}/openai/v1/audio/transcriptions")),
+        model: "whisper-large-v3-turbo".to_string(),
+        language: "ru".to_string(),
+        ..Config::default()
+    };
+
+    let client = SttClient::new_with_env(&cfg, |_| None).expect("build groq client");
+    let wav = TempAudioFile::new_wav("ru-halluc");
+    let res = client
+        .transcribe(
+            SttRequest {
+                audio: wav.upload(),
+                prompt: "agy, PipeWire".to_string(),
+                language: "ru".to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("transcribe groq");
+
+    assert!(res.dropped_as_silence);
+    assert!(res.text.is_empty());
+}
+
+#[test]
+fn filter_transcript_for_language_drops_english_silence_hallucinations_on_ru() {
+    let low_no_speech = [SegmentProb {
+        no_speech_prob: 0.12,
+    }];
+    let medium_no_speech = [SegmentProb {
+        no_speech_prob: 0.65,
+    }];
+
+    for phantom in ["Thank you", "Thank you.", "Thanks!", "you", "Bye."] {
+        assert_eq!(
+            filter_transcript_for_language(phantom, &low_no_speech, "ru"),
+            None,
+            "stray EN hallucination '{phantom}' must be dropped for language=ru"
+        );
+        assert_eq!(
+            filter_transcript_for_language(phantom, &medium_no_speech, "en"),
+            None,
+            "stray EN hallucination '{phantom}' with high no_speech_prob must be dropped for en"
+        );
+    }
+
+    // Genuine English "Thank you" with confident speech stays intact
+    assert_eq!(
+        filter_transcript_for_language("Thank you", &low_no_speech, "en").as_deref(),
+        Some("Thank you")
+    );
+    // Genuine Russian speech containing Latin terms stays intact
+    assert_eq!(
+        filter_transcript_for_language("Пилим фикс в PipeWire и пушим", &low_no_speech, "ru")
+            .as_deref(),
+        Some("Пилим фикс в PipeWire и пушим")
     );
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -134,6 +135,24 @@ impl HotkeyMode {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderProfile {
+    pub api_key: String,
+    pub endpoint_url: Option<String>,
+    pub model: String,
+}
+
+impl fmt::Debug for ProviderProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderProfile")
+            .field("api_key", &"[REDACTED]")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -155,6 +174,10 @@ pub struct Config {
     pub hotkey_key: String,
     pub hold_threshold_ms: u64,
     pub hotkey_tap_passthrough: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_profiles: BTreeMap<String, ProviderProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_device: Option<String>,
 }
 
 impl Default for Config {
@@ -178,6 +201,8 @@ impl Default for Config {
             hotkey_key: "grave".to_string(),
             hold_threshold_ms: 220,
             hotkey_tap_passthrough: true,
+            provider_profiles: BTreeMap::new(),
+            preferred_device: None,
         }
     }
 }
@@ -203,6 +228,8 @@ impl fmt::Debug for Config {
             .field("hotkey_key", &self.hotkey_key)
             .field("hold_threshold_ms", &self.hold_threshold_ms)
             .field("hotkey_tap_passthrough", &self.hotkey_tap_passthrough)
+            .field("provider_profiles", &self.provider_profiles)
+            .field("preferred_device", &self.preferred_device)
             .finish()
     }
 }
@@ -267,6 +294,57 @@ impl Config {
         }
 
         write_result
+    }
+
+    /// Switches active STT provider while preserving per-provider API key, endpoint,
+    /// and model inside `provider_profiles` so toggling providers never wipes credentials.
+    pub fn switch_provider(&mut self, next: SttProvider) {
+        if self.provider == next {
+            return;
+        }
+        if self.provider != SttProvider::Parakeet {
+            self.provider_profiles.insert(
+                self.provider.as_str().to_string(),
+                ProviderProfile {
+                    api_key: self.api_key.clone(),
+                    endpoint_url: self.endpoint_url.clone(),
+                    model: self.model.clone(),
+                },
+            );
+        }
+        self.provider = next;
+        if next == SttProvider::Parakeet {
+            self.model = next.default_model().to_string();
+            return;
+        }
+        if let Some(saved) = self.provider_profiles.get(next.as_str()).cloned() {
+            self.api_key = saved.api_key;
+            self.endpoint_url = saved.endpoint_url;
+            self.model = if saved.model.trim().is_empty() {
+                next.default_model().to_string()
+            } else {
+                saved.model
+            };
+        } else {
+            self.api_key.clear();
+            self.endpoint_url = None;
+            self.model = next.default_model().to_string();
+        }
+    }
+
+    /// Mirrors edits to the active non-Parakeet provider into `provider_profiles`
+    /// once per-provider profiles are in use so saved state never diverges.
+    pub fn snapshot_active_provider_profile(&mut self) {
+        if self.provider != SttProvider::Parakeet && !self.provider_profiles.is_empty() {
+            self.provider_profiles.insert(
+                self.provider.as_str().to_string(),
+                ProviderProfile {
+                    api_key: self.api_key.clone(),
+                    endpoint_url: self.endpoint_url.clone(),
+                    model: self.model.clone(),
+                },
+            );
+        }
     }
 
     pub fn effective_endpoint(&self) -> &str {

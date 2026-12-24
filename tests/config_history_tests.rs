@@ -488,3 +488,54 @@ fn history_store_zero_max_entries_disables_pruning_and_unicode_search_matches_cj
     assert_eq!(fr_hits.len(), 1);
     assert_eq!(fr_hits[0].id, id_fr);
 }
+
+#[test]
+fn provider_profiles_preserve_credentials_across_switches_and_redact_debug() {
+    let tmp = TempTestDir::new("provider-profiles");
+    let path = tmp.path.join("config.toml");
+
+    let mut cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "gsk_super_secret_groq_key".to_string(),
+        endpoint_url: Some("https://groq.custom.local/v1".to_string()),
+        model: "whisper-large-v3".to_string(),
+        preferred_device: Some("192.168.1.14:35253".to_string()),
+        ..Config::default()
+    };
+
+    // Switch Groq -> OpenAI: Groq profile is preserved, OpenAI starts clean (no key leak).
+    cfg.switch_provider(SttProvider::OpenAi);
+    assert_eq!(cfg.provider, SttProvider::OpenAi);
+    assert!(cfg.api_key.is_empty());
+    assert_eq!(cfg.endpoint_url, None);
+    assert_eq!(cfg.model, SttProvider::OpenAi.default_model());
+    cfg.api_key = "sk_super_secret_openai_key".to_string();
+    cfg.model = "gpt-4o-transcribe".to_string();
+
+    // Switch OpenAI -> Parakeet -> Groq: Groq credentials and custom endpoint return intact.
+    cfg.switch_provider(SttProvider::Parakeet);
+    assert_eq!(cfg.provider, SttProvider::Parakeet);
+    assert_eq!(cfg.model, SttProvider::Parakeet.default_model());
+
+    cfg.switch_provider(SttProvider::Groq);
+    assert_eq!(cfg.provider, SttProvider::Groq);
+    assert_eq!(cfg.api_key, "gsk_super_secret_groq_key");
+    assert_eq!(
+        cfg.endpoint_url.as_deref(),
+        Some("https://groq.custom.local/v1")
+    );
+    assert_eq!(cfg.model, "whisper-large-v3");
+
+    // Debug output must never leak any API key (top-level or nested inside provider_profiles).
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("gsk_super_secret_groq_key"), "leaked groq key: {dbg}");
+    assert!(!dbg.contains("sk_super_secret_openai_key"), "leaked openai key: {dbg}");
+
+    // Save -> reload (simulated restart/reboot) -> switch back to OpenAI must restore OpenAI key.
+    cfg.save(&path).expect("save config with profiles");
+    let mut reloaded = Config::load(&path).expect("reload config");
+    assert_eq!(reloaded.preferred_device.as_deref(), Some("192.168.1.14:35253"));
+    reloaded.switch_provider(SttProvider::OpenAi);
+    assert_eq!(reloaded.api_key, "sk_super_secret_openai_key");
+    assert_eq!(reloaded.model, "gpt-4o-transcribe");
+}

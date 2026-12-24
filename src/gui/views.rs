@@ -138,6 +138,7 @@ pub struct GuiState {
     pub capturing_hotkey: bool,
     pub settings_dirty: bool,
     pub settings_dirty_at: Option<Instant>,
+    pub settings_last_edit_at: Option<Instant>,
     pub settings_saved_at: Option<Instant>,
     pub copied_feedback: Option<(String, Instant)>,
     pub keybind_compositor: KeybindCompositor,
@@ -206,6 +207,7 @@ impl GuiState {
             capturing_hotkey: false,
             settings_dirty: false,
             settings_dirty_at: None,
+            settings_last_edit_at: None,
             settings_saved_at: None,
             copied_feedback: None,
             keybind_compositor: KeybindCompositor::Niri,
@@ -247,16 +249,19 @@ impl GuiState {
     }
 
     pub fn mark_settings_dirty(&mut self) {
+        let now = Instant::now();
         self.settings_dirty = true;
         self.settings_saved_at = None;
+        self.settings_last_edit_at = Some(now);
         if self.settings_dirty_at.is_none() {
-            self.settings_dirty_at = Some(Instant::now());
+            self.settings_dirty_at = Some(now);
         }
     }
 
     pub fn mark_settings_saved(&mut self) {
         if !self.settings_dirty {
             self.settings_dirty_at = None;
+            self.settings_last_edit_at = None;
             self.settings_saved_at = Some(Instant::now());
         }
     }
@@ -331,6 +336,7 @@ impl GuiState {
             .collect();
         self.config.theme = self.theme;
         self.config.ui_language = self.ui_lang;
+        self.config.snapshot_active_provider_profile();
     }
 
     pub fn rms_slice(&self) -> Vec<f32> {
@@ -1547,6 +1553,7 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                 state.sync_draft_into_config();
                 state.settings_dirty = false;
                 state.settings_dirty_at = None;
+                state.settings_last_edit_at = None;
                 state.pending_actions.push(GuiAction::SaveConfig);
             }
             if state.settings_dirty {
@@ -1677,8 +1684,10 @@ fn render_settings_tab(ui: &mut Ui, palette: &Palette, t: &Strings, state: &mut 
                                 selected,
                             );
                             if resp.clicked() && !selected {
-                                state.config.provider = prov;
-                                state.config.model = prov.default_model().to_string();
+                                state.sync_draft_into_config();
+                                state.config.switch_provider(prov);
+                                state.endpoint_input =
+                                    state.config.endpoint_url.clone().unwrap_or_default();
                                 state.confirm_delete_model = false;
                                 state.mark_settings_dirty();
                             }

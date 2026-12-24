@@ -507,6 +507,11 @@ struct FakeBackendConfig {
     delete_calls: AtomicUsize,
     model_installed: AtomicBool,
     download_started_notify: Notify,
+    probe_mic_alive_override: std::sync::Mutex<Option<bool>>,
+    mic_active_override: std::sync::Mutex<Option<bool>>,
+    ensure_mic_source_override: std::sync::Mutex<Option<String>>,
+    ensure_mic_calls: AtomicUsize,
+    ensure_mic_reconnect_on_call: AtomicBool,
 }
 
 struct FakeBackend {
@@ -548,17 +553,39 @@ impl DaemonBackend for FakeBackend {
         cfg: &'a Config,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MicStatus> + Send + 'a>> {
         let source_name = cfg.virtual_mic_name.clone();
+        let active = self
+            .state
+            .mic_active_override
+            .lock()
+            .unwrap()
+            .unwrap_or(true);
         Box::pin(async move {
             MicStatus {
-                active: true,
+                active,
                 source_name,
-                device_serial: Some("fake-serial".to_string()),
-                device_model: Some("FakePhone".to_string()),
+                device_serial: if active {
+                    Some("fake-serial".to_string())
+                } else {
+                    None
+                },
+                device_model: if active {
+                    Some("FakePhone".to_string())
+                } else {
+                    None
+                },
                 transport: None,
                 scrcpy_pid: None,
                 fallback_hardware_source: None,
             }
         })
+    }
+
+    fn probe_mic_alive<'a>(
+        &'a self,
+        _cfg: &'a Config,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + 'a>> {
+        let val = *self.state.probe_mic_alive_override.lock().unwrap();
+        Box::pin(async move { val })
     }
 
     fn ensure_mic_source<'a>(
@@ -568,8 +595,16 @@ impl DaemonBackend for FakeBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, VoxError>> + Send + 'a>>
     {
         let delay = self.state.connect_delay;
-        let source = cfg.virtual_mic_name.clone();
+        let source = self
+            .state
+            .ensure_mic_source_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| cfg.virtual_mic_name.clone());
+        let state = Arc::clone(&self.state);
         Box::pin(async move {
+            state.ensure_mic_calls.fetch_add(1, Ordering::SeqCst);
             if !delay.is_zero() {
                 tokio::select! {
                     biased;
@@ -579,6 +614,10 @@ impl DaemonBackend for FakeBackend {
             }
             if cancel.is_cancelled() {
                 return Err(VoxError::Cancelled);
+            }
+            if state.ensure_mic_reconnect_on_call.load(Ordering::SeqCst) {
+                *state.probe_mic_alive_override.lock().unwrap() = Some(true);
+                *state.mic_active_override.lock().unwrap() = Some(true);
             }
             Ok(source)
         })
@@ -849,6 +888,7 @@ async fn daemon_ipc_roundtrip_latency_context_and_history() {
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -988,6 +1028,7 @@ async fn daemon_cleans_stale_socket_and_rejects_active_socket() {
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1007,6 +1048,7 @@ async fn daemon_cleans_stale_socket_and_rejects_active_socket() {
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
     let dup_err = run_daemon(dup_opts, CancellationToken::new())
         .await
@@ -1037,6 +1079,7 @@ async fn daemon_rapid_double_tap_toggle_spawns_at_most_one_recorder_and_ignores_
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1136,6 +1179,7 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1184,6 +1228,7 @@ async fn daemon_cancel_during_connecting_and_transcribing_aborts_immediately_and
         history_path: env2.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg2)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
     let task2 = tokio::spawn(run_daemon(opts2, shutdown2.clone()));
     wait_for_socket(&env2.socket_path).await;
@@ -1297,6 +1342,7 @@ async fn daemon_subscribe_delivers_state_changes_and_survives_subscriber_disconn
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1551,6 +1597,7 @@ async fn daemon_paste_uses_post_recording_focused_window_and_falls_back_when_unk
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1681,6 +1728,7 @@ async fn daemon_socket_directly_in_tmp_keeps_socket_0600_and_uses_private_0700_w
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -1777,6 +1825,7 @@ async fn daemon_record_start_stop_and_reload_hotkey_config() {
         history_path: env.history_path.clone(),
         backend: Some(backend),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
     wait_for_socket(&env.socket_path).await;
@@ -1928,6 +1977,7 @@ async fn daemon_record_start_stop_edge_races_and_stale_session_isolation() {
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2152,6 +2202,7 @@ async fn daemon_recovers_to_idle_and_cleans_wav_on_stt_error_silence_and_paste_f
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2344,6 +2395,7 @@ async fn daemon_survives_corrupt_config_reload_without_clobbering_active_config(
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2397,6 +2449,7 @@ async fn daemon_rejects_oversized_and_malformed_ipc_without_poisoning_next_clien
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2494,6 +2547,7 @@ async fn daemon_fails_cleanly_on_corrupt_sqlite_history_without_leaving_socket()
             FakeBackendConfig::default(),
         )))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let res = run_daemon(opts, shutdown).await;
@@ -2535,6 +2589,7 @@ async fn daemon_model_download_is_single_flight_streams_progress_and_supports_ca
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2685,6 +2740,7 @@ async fn daemon_model_delete_rejects_while_transcribing_parakeet_and_succeeds_wh
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2780,6 +2836,7 @@ async fn daemon_reload_config_unloads_parakeet_when_switching_to_cloud_provider(
         history_path: env.history_path.clone(),
         backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
 
     let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
@@ -2812,6 +2869,347 @@ async fn daemon_reload_config_unloads_parakeet_when_switching_to_cloud_provider(
         other => panic!("expected Status on ReloadConfig, got {other:?}"),
     }
     assert!(fake_cfg.unload_calls.load(Ordering::SeqCst) >= 1);
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_status_marks_dropped_virtual_mic_inactive_when_probe_fails() {
+    let env = TempDaemonEnv::new("status-probe-drop");
+    Config::default()
+        .save(&env.config_path)
+        .expect("save default config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig::default());
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: None,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+    let first = sub
+        .next_event()
+        .await
+        .expect("initial event")
+        .expect("some event");
+    assert!(matches!(
+        first,
+        DaemonEvent::StateChanged(st) if st.mic.active
+    ));
+
+    // Simulate scrcpy dying while daemon is idle
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+
+    let resp = send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1))
+        .await
+        .expect("status after drop");
+    match resp {
+        IpcResponse::Status(st) => {
+            assert!(
+                !st.mic.active,
+                "status must flip mic.active=false when probe reports dead bridge"
+            );
+            assert_eq!(st.mic.scrcpy_pid, None);
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), sub.next_event())
+        .await
+        .expect("state broadcast timeout")
+        .expect("read event")
+        .expect("some event");
+    assert!(matches!(
+        ev,
+        DaemonEvent::StateChanged(st) if !st.mic.active
+    ));
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_watchdog_recovers_dropped_virtual_mic_and_respects_mic_stop() {
+    let env = TempDaemonEnv::new("watchdog-recover-stop");
+    Config::default()
+        .save(&env.config_path)
+        .expect("save default config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        probe_mic_alive_override: std::sync::Mutex::new(Some(false)),
+        mic_active_override: std::sync::Mutex::new(Some(false)),
+        ensure_mic_reconnect_on_call: AtomicBool::new(true),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: Some(Duration::from_millis(30)),
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    // 1. Initial watchdog run warms up the virtual mic automatically.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.mic.active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog must bring virtual mic active on startup"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_boot_calls = fake_cfg.ensure_mic_calls.load(Ordering::SeqCst);
+    assert!(after_boot_calls >= 1);
+
+    // 2. Drop the bridge and verify watchdog self-heals it automatically.
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(false);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fake_cfg.ensure_mic_calls.load(Ordering::SeqCst) > after_boot_calls
+            && let Ok(IpcResponse::Status(st)) =
+                send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.mic.active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watchdog must reconnect dropped virtual mic"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. Explicit MicStop must suppress watchdog auto-reconnect.
+    let stop_resp = send_request(&env.socket_path, IpcRequest::MicStop, Duration::from_secs(1))
+        .await
+        .expect("mic stop");
+    assert!(matches!(stop_resp, IpcResponse::Status(st) if !st.mic.active));
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(false);
+    let calls_at_stop = fake_cfg.ensure_mic_calls.load(Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        fake_cfg.ensure_mic_calls.load(Ordering::SeqCst),
+        calls_at_stop,
+        "watchdog must not reconnect after explicit MicStop"
+    );
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_watchdog_backs_off_on_hardware_fallback_without_broadcast_storm() {
+    let env = TempDaemonEnv::new("watchdog-hw-backoff");
+    Config::default()
+        .save(&env.config_path)
+        .expect("save default config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        probe_mic_alive_override: std::sync::Mutex::new(Some(false)),
+        mic_active_override: std::sync::Mutex::new(Some(false)),
+        ensure_mic_source_override: std::sync::Mutex::new(Some(
+            "alsa_input.pci-host-mic".to_string(),
+        )),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: Some(Duration::from_millis(40)),
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+    let _initial = sub
+        .next_event()
+        .await
+        .expect("initial event")
+        .expect("some event");
+
+    // Observe for 260ms: with 40ms poll + exponential backoff (40 -> 80 -> 160 -> 320),
+    // hardware fallback must back off and emit zero redundant unchanged StateChanged events.
+    let mut extra_state_events = 0usize;
+    let observe_until = tokio::time::Instant::now() + Duration::from_millis(260);
+    while tokio::time::Instant::now() < observe_until {
+        let rem = observe_until.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(Some(DaemonEvent::StateChanged(_)))) =
+            tokio::time::timeout(rem, sub.next_event()).await
+        {
+            extra_state_events += 1;
+        }
+    }
+
+    let calls = fake_cfg.ensure_mic_calls.load(Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&calls),
+        "expected exponential backoff (1..=4 calls in 260ms), got {calls}"
+    );
+    assert_eq!(
+        extra_state_events, 0,
+        "unchanged hardware fallback must not spam StateChanged broadcasts"
+    );
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_cancel_connecting_wakes_watchdog_to_finish_mic_warmup() {
+    let env = TempDaemonEnv::new("watchdog-cancel-wake");
+    Config::default()
+        .save(&env.config_path)
+        .expect("save default config");
+
+    // Start alive so the initial watchdog pass doesn't reconnect, then drop before RecordStart.
+    let fake_cfg = Arc::new(FakeBackendConfig {
+        connect_delay: Duration::from_millis(120),
+        probe_mic_alive_override: std::sync::Mutex::new(Some(true)),
+        mic_active_override: std::sync::Mutex::new(Some(true)),
+        ensure_mic_reconnect_on_call: AtomicBool::new(true),
+        ..FakeBackendConfig::default()
+    });
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        // Long poll interval proves recovery came from CancelConnecting wake, not periodic poll.
+        mic_watchdog_interval: Some(Duration::from_secs(30)),
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(false);
+
+    // Hold press enters Connecting, then brief release triggers CancelConnecting.
+    let start_resp = send_request(
+        &env.socket_path,
+        IpcRequest::RecordStart,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("record start");
+    assert!(matches!(
+        start_resp,
+        IpcResponse::Status(st) if st.state == DaemonStateKind::Connecting
+    ));
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let stop_resp = send_request(
+        &env.socket_path,
+        IpcRequest::RecordStop,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("record stop during connecting");
+    assert!(matches!(
+        stop_resp,
+        IpcResponse::Status(st) if st.state == DaemonStateKind::Idle
+    ));
+
+    // Watchdog woken by CancelConnecting must finish reconnecting within <1s (not 30s).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if *fake_cfg.probe_mic_alive_override.lock().unwrap() == Some(true)
+            && let Ok(IpcResponse::Status(st)) =
+                send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.mic.active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "CancelConnecting must wake watchdog immediately to finish warming up mic"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_mic_start_persists_explicit_preferred_device_across_restart() {
+    let env = TempDaemonEnv::new("preferred-device-persist");
+    Config::default()
+        .save(&env.config_path)
+        .expect("save default config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig::default());
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: None,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let resp = send_request(
+        &env.socket_path,
+        IpcRequest::MicStart {
+            target: Some("192.168.1.77:43210".to_string()),
+        },
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("mic start with explicit target");
+    assert!(matches!(resp, IpcResponse::Status(st) if st.mic.active));
+
+    let on_disk = Config::load(&env.config_path).expect("reload config");
+    assert_eq!(
+        on_disk.preferred_device.as_deref(),
+        Some("192.168.1.77:43210")
+    );
+    let mode = fs::metadata(&env.config_path)
+        .expect("config metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
 
     shutdown.cancel();
     task.await.expect("daemon join").expect("daemon clean exit");

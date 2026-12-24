@@ -5,22 +5,25 @@ pub mod theme;
 pub mod views;
 pub mod widgets;
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc as std_mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinSet;
 
 use crate::adb::{self, AdbDevice, MdnsService};
 use crate::cli::GuiArgs;
-use crate::config::{Config, ThemeMode, UiLang};
+use crate::config::{Config, HotkeyMode, ThemeMode, UiLang};
 use crate::daemon::DaemonStatus;
 use crate::error::VoxError;
 use crate::git_context::GitContext;
 use crate::gui::views::{BannerMessage, GuiAction, render_hud_ui, render_main_ui};
 use crate::gui::widgets::BadgeTone;
 use crate::history::{HistoryEntry, HistoryStore};
+use crate::hotkey;
 use crate::ipc::{self, DaemonEvent, EventSubscription, IpcRequest, IpcResponse};
 use crate::parakeet::ModelStatus;
 
@@ -30,6 +33,8 @@ const IPC_REQ_TIMEOUT: Duration = Duration::from_secs(3);
 const MIC_REQ_TIMEOUT: Duration = Duration::from_secs(12);
 const PAIR_REQ_TIMEOUT: Duration = Duration::from_secs(12);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+const EXIT_RELOAD_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone)]
 pub struct GuiIpcConfig {
@@ -73,22 +78,49 @@ enum WorkerUpdate {
 
 enum WorkerCommand {
     Action(GuiAction),
-    SaveConfig(Config),
+    SaveConfig(Box<Config>),
     PersistTheme(ThemeMode),
     PersistUiLang(UiLang),
 }
 
 pub struct GuiIpcClient {
-    cmd_tx: tokio_mpsc::UnboundedSender<WorkerCommand>,
+    cmd_tx: Option<tokio_mpsc::UnboundedSender<WorkerCommand>>,
     ev_rx: std_mpsc::Receiver<WorkerUpdate>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
+    worker_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl GuiIpcClient {
     pub fn spawn(cfg: GuiIpcConfig, egui_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = std_mpsc::channel();
-        spawn_ipc_worker(cfg, egui_ctx, cmd_rx, ev_tx);
-        Self { cmd_tx, ev_rx }
+        let (worker_thread, worker_task) = spawn_ipc_worker(cfg, egui_ctx, cmd_rx, ev_tx);
+        Self {
+            cmd_tx: Some(cmd_tx),
+            ev_rx,
+            worker_thread,
+            worker_task,
+        }
+    }
+
+    /// Closes the command channel and waits for the IPC worker thread to finish
+    /// draining all queued persistence commands (`SaveConfig`, `PersistTheme`, `PersistUiLang`).
+    pub fn shutdown_and_drain(&mut self) {
+        self.cmd_tx.take();
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Async variant of `shutdown_and_drain` for tokio-hosted callers and tests.
+    pub async fn shutdown_and_drain_async(&mut self) {
+        self.cmd_tx.take();
+        if let Some(task) = self.worker_task.take() {
+            let _ = task.await;
+        }
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
     }
 
     pub fn drain_into(&self, state: &mut GuiState) -> usize {
@@ -137,35 +169,112 @@ impl GuiIpcClient {
 
     pub fn dispatch_actions(&self, state: &mut GuiState) {
         let actions = std::mem::take(&mut state.pending_actions);
+        let Some(cmd_tx) = self.cmd_tx.as_ref() else {
+            return;
+        };
         for action in actions {
             match action {
                 GuiAction::SaveConfig => {
                     state.sync_draft_into_config();
-                    let _ = self
-                        .cmd_tx
-                        .send(WorkerCommand::SaveConfig(state.config.clone()));
+                    let _ = cmd_tx.send(WorkerCommand::SaveConfig(Box::new(state.config.clone())));
                 }
                 GuiAction::ToggleTheme => {
                     // Persist only `.theme` on disk so unsaved Settings drafts are never committed.
-                    let _ = self.cmd_tx.send(WorkerCommand::PersistTheme(state.theme));
+                    let _ = cmd_tx.send(WorkerCommand::PersistTheme(state.theme));
                 }
                 GuiAction::ChangeUiLang(lang) => {
                     // Persist only `.ui_language` on disk so unsaved Settings drafts stay untouched.
-                    let _ = self.cmd_tx.send(WorkerCommand::PersistUiLang(lang));
+                    let _ = cmd_tx.send(WorkerCommand::PersistUiLang(lang));
                 }
                 GuiAction::CopyText(_) | GuiAction::RegenerateQr => {}
                 other => {
-                    let _ = self.cmd_tx.send(WorkerCommand::Action(other));
+                    let _ = cmd_tx.send(WorkerCommand::Action(other));
                 }
             }
         }
     }
 }
 
+pub fn can_autosave_settings(state: &GuiState) -> bool {
+    if state.capturing_hotkey {
+        return false;
+    }
+    state.config.hotkey_mode == HotkeyMode::Disabled
+        || hotkey::parse_key_code(&state.config.hotkey_key).is_some()
+}
+
+/// Queues `GuiAction::SaveConfig` once dirty edits settle past `debounce` so settings
+/// persist automatically even if the user closes the window or reboots without clicking Save.
+pub fn maybe_queue_autosave(state: &mut GuiState, now: Instant, debounce: Duration) -> bool {
+    if !state.settings_dirty || !can_autosave_settings(state) {
+        return false;
+    }
+    let last_edit = state
+        .settings_last_edit_at
+        .or(state.settings_dirty_at)
+        .unwrap_or(now);
+    if now.saturating_duration_since(last_edit) < debounce {
+        return false;
+    }
+    state.sync_draft_into_config();
+    state.settings_dirty = false;
+    state.settings_dirty_at = None;
+    state.settings_last_edit_at = None;
+    state.pending_actions.push(GuiAction::SaveConfig);
+    true
+}
+
+/// Synchronously flushes any pending dirty settings to disk and notifies the running daemon
+/// when the GUI exits (window close, logout, or system reboot).
+pub fn flush_dirty_settings_on_exit(
+    state: &mut GuiState,
+    config_path: &Path,
+    socket_path: &Path,
+) -> Result<bool, VoxError> {
+    if !state.settings_dirty {
+        return Ok(false);
+    }
+    state.sync_draft_into_config();
+    let on_disk = Config::load(config_path).ok();
+    // Never overwrite a valid hotkey on disk with a half-typed invalid key during exit.
+    if !can_autosave_settings(state)
+        && let Some(disk) = on_disk.as_ref()
+    {
+        state.config.hotkey_key = disk.hotkey_key.clone();
+    }
+    // GUI Settings never edits `preferred_device`; always preserve the daemon-owned value on disk.
+    if let Some(disk) = on_disk {
+        state.config.preferred_device = disk.preferred_device;
+    }
+    state.config.save(config_path)?;
+    state.settings_dirty = false;
+    state.settings_dirty_at = None;
+    state.settings_last_edit_at = None;
+    let _ = notify_daemon_reload_blocking(socket_path);
+    Ok(true)
+}
+
+fn notify_daemon_reload_blocking(socket_path: &Path) -> std::io::Result<()> {
+    let mut stream = StdUnixStream::connect(socket_path)?;
+    let _ = stream.set_write_timeout(Some(EXIT_RELOAD_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(EXIT_RELOAD_TIMEOUT));
+    let mut line = serde_json::to_string(&IpcRequest::ReloadConfig)
+        .map_err(std::io::Error::other)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    // Best-effort read of the daemon reply so ReloadConfig finishes before process exit.
+    let mut resp = String::new();
+    let _ = BufReader::new(stream).read_line(&mut resp);
+    Ok(())
+}
+
 struct VoxLinkApp {
     state: GuiState,
     hud_mode: bool,
     ipc: GuiIpcClient,
+    config_path: PathBuf,
+    socket_path: PathBuf,
 }
 
 impl VoxLinkApp {
@@ -180,12 +289,17 @@ impl VoxLinkApp {
             state.theme = t;
         }
         let _ = theme::apply_theme(&cc.egui_ctx, state.theme);
-        let ipc = GuiIpcClient::spawn(GuiIpcConfig::default(), cc.egui_ctx.clone());
+        let ipc_cfg = GuiIpcConfig::default();
+        let config_path = ipc_cfg.config_path.clone();
+        let socket_path = ipc_cfg.socket_path.clone();
+        let ipc = GuiIpcClient::spawn(ipc_cfg, cc.egui_ctx.clone());
 
         Self {
             state,
             hud_mode,
             ipc,
+            config_path,
+            socket_path,
         }
     }
 }
@@ -197,8 +311,33 @@ impl eframe::App for VoxLinkApp {
             render_hud_ui(ui, &mut self.state);
         } else {
             render_main_ui(ui, &mut self.state);
+            let now = Instant::now();
+            if self.state.settings_dirty
+                && can_autosave_settings(&self.state)
+                && !maybe_queue_autosave(&mut self.state, now, AUTOSAVE_DEBOUNCE)
+            {
+                let last = self
+                    .state
+                    .settings_last_edit_at
+                    .or(self.state.settings_dirty_at)
+                    .unwrap_or(now);
+                let rem = AUTOSAVE_DEBOUNCE.saturating_sub(now.saturating_duration_since(last));
+                ui.ctx()
+                    .request_repaint_after(rem.max(Duration::from_millis(50)));
+            }
         }
         self.ipc.dispatch_actions(&mut self.state);
+    }
+
+    fn on_exit(&mut self) {
+        // 1. Drain any already-queued SaveConfig / PersistTheme / PersistUiLang writes first
+        // so worker tasks finish cleanly and never race with the final synchronous flush.
+        self.ipc.shutdown_and_drain();
+        // 2. Flush any remaining unqueued dirty settings directly to disk + reload daemon.
+        if !self.hud_mode {
+            let _ =
+                flush_dirty_settings_on_exit(&mut self.state, &self.config_path, &self.socket_path);
+        }
     }
 }
 
@@ -269,11 +408,15 @@ fn spawn_ipc_worker(
     egui_ctx: egui::Context,
     cmd_rx: tokio_mpsc::UnboundedReceiver<WorkerCommand>,
     ev_tx: std_mpsc::Sender<WorkerUpdate>,
+) -> (
+    Option<std::thread::JoinHandle<()>>,
+    Option<tokio::task::JoinHandle<()>>,
 ) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run_ipc_worker(cfg, egui_ctx, cmd_rx, ev_tx));
+        let task = handle.spawn(run_ipc_worker(cfg, egui_ctx, cmd_rx, ev_tx));
+        (None, Some(task))
     } else {
-        let _ = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("voxlink-gui-ipc".to_string())
             .spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -282,7 +425,9 @@ fn spawn_ipc_worker(
                 {
                     rt.block_on(run_ipc_worker(cfg, egui_ctx, cmd_rx, ev_tx));
                 }
-            });
+            })
+            .ok();
+        (thread, None)
     }
 }
 
@@ -342,6 +487,7 @@ async fn run_ipc_worker(
 
         if let Some(active_sub) = sub.as_mut() {
             tokio::select! {
+                biased;
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     dispatch_worker_command(
@@ -366,6 +512,7 @@ async fn run_ipc_worker(
             }
         } else {
             tokio::select! {
+                biased;
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     dispatch_worker_command(
@@ -390,6 +537,8 @@ async fn run_ipc_worker(
             }
         }
     }
+
+    bg_tasks.abort_all();
 }
 
 async fn dispatch_worker_command(
@@ -516,7 +665,12 @@ async fn handle_worker_command(
     send: &(impl Fn(WorkerUpdate) + ?Sized),
 ) {
     match cmd {
-        WorkerCommand::SaveConfig(cfg) => match cfg.save(config_path) {
+        WorkerCommand::SaveConfig(mut cfg) => {
+            // GUI Settings never edits `preferred_device`; unconditionally preserve disk value.
+            if let Ok(on_disk) = Config::load(config_path) {
+                cfg.preferred_device = on_disk.preferred_device;
+            }
+            match cfg.save(config_path) {
             Ok(()) => {
                 match ipc::send_request(socket_path, IpcRequest::ReloadConfig, IPC_REQ_TIMEOUT)
                     .await
@@ -540,23 +694,38 @@ async fn handle_worker_command(
                 tone: BadgeTone::Danger,
                 text: format!("Failed to save config: {err}"),
             })),
-        },
-        WorkerCommand::PersistTheme(mode) => {
-            if let Err(err) = persist_theme_only(config_path, mode) {
+            }
+        }
+        WorkerCommand::PersistTheme(mode) => match persist_theme_only(config_path, mode) {
+            Ok(()) => {
+                if let Ok(IpcResponse::Status(st)) =
+                    ipc::send_request(socket_path, IpcRequest::ReloadConfig, IPC_REQ_TIMEOUT).await
+                {
+                    send(WorkerUpdate::Status(st));
+                }
+            }
+            Err(err) => {
                 send(WorkerUpdate::Banner(BannerMessage {
                     tone: BadgeTone::Danger,
                     text: format!("Failed to save theme: {err}"),
                 }));
             }
-        }
-        WorkerCommand::PersistUiLang(lang) => {
-            if let Err(err) = persist_ui_lang_only(config_path, lang) {
+        },
+        WorkerCommand::PersistUiLang(lang) => match persist_ui_lang_only(config_path, lang) {
+            Ok(()) => {
+                if let Ok(IpcResponse::Status(st)) =
+                    ipc::send_request(socket_path, IpcRequest::ReloadConfig, IPC_REQ_TIMEOUT).await
+                {
+                    send(WorkerUpdate::Status(st));
+                }
+            }
+            Err(err) => {
                 send(WorkerUpdate::Banner(BannerMessage {
                     tone: BadgeTone::Danger,
                     text: format!("Failed to save interface language: {err}"),
                 }));
             }
-        }
+        },
         WorkerCommand::Action(action) => match action {
             GuiAction::ToggleDictation => {
                 apply_ipc_result(

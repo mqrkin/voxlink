@@ -714,6 +714,7 @@ async fn gui_ipc_worker_offline_reconnect_live_events_history_and_shutdown() {
             history_path: env.history_path.clone(),
             backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
             notify_enabled: false,
+        mic_watchdog_interval: None,
         },
         shutdown.clone(),
     ));
@@ -840,6 +841,7 @@ async fn toggle_theme_persists_only_theme_without_committing_unsaved_settings_dr
             history_path: env.history_path.clone(),
             backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
             notify_enabled: false,
+        mic_watchdog_interval: None,
         },
         shutdown.clone(),
     ));
@@ -968,6 +970,7 @@ async fn change_ui_lang_persists_only_ui_language_with_0600_and_preserves_unsave
             history_path: env.history_path.clone(),
             backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
             notify_enabled: false,
+        mic_watchdog_interval: None,
         },
         shutdown.clone(),
     ));
@@ -1063,6 +1066,7 @@ async fn slow_mic_start_does_not_block_live_events_or_cancel_and_reports_error_b
             history_path: env.history_path.clone(),
             backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
             notify_enabled: false,
+        mic_watchdog_interval: None,
         },
         shutdown.clone(),
     ));
@@ -1257,6 +1261,7 @@ async fn gui_ipc_model_download_streams_progress_and_handles_cancel() {
         history_path: env.history_path.clone(),
         backend: Some(backend),
         notify_enabled: false,
+        mic_watchdog_interval: None,
     };
     let daemon_task = tokio::spawn(run_daemon(opts, shutdown.clone()));
 
@@ -1645,4 +1650,161 @@ fn real_user_stress_load_six_locales_history_pairing_and_settings_fit_860px() {
         "Real-user stress 860px overflow detected:\n{}",
         failures.join("\n")
     );
+}
+
+#[tokio::test]
+async fn autosave_and_exit_flush_persist_dirty_settings_and_preserve_preferred_device() {
+    use std::time::Instant;
+    use voxlink::config::{HotkeyMode, PasteMode};
+    use voxlink::gui::{flush_dirty_settings_on_exit, maybe_queue_autosave};
+    use voxlink::ipc::{IpcRequest, IpcResponse, send_request};
+
+    let initial_cfg = Config {
+        provider: SttProvider::Groq,
+        api_key: "gsk_initial_key".to_string(),
+        language: "ru".to_string(),
+        hotkey_key: "grave".to_string(),
+        preferred_device: Some("192.168.1.14:35253".to_string()),
+        ..Config::default()
+    };
+    let env = TempGuiEnv::new("autosave-exit-flush", &initial_cfg);
+
+    let fake_state = Arc::new(GuiFakeBackendState::default());
+    let shutdown = CancellationToken::new();
+    let daemon_task = tokio::spawn(run_daemon(
+        DaemonOptions {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            backend: Some(Arc::new(GuiFakeBackend::new(Arc::clone(&fake_state)))),
+            notify_enabled: false,
+            mic_watchdog_interval: None,
+        },
+        shutdown.clone(),
+    ));
+    let sock_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !env.socket_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < sock_deadline,
+            "daemon socket did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 1. Debounced autosave waits for settle window and skips invalid half-typed hotkeys.
+    let mut state = GuiState::new(Config {
+        // Stale non-None preferred_device (phone-A) while disk already moved to phone-B
+        preferred_device: Some("192.168.1.10:11111".to_string()),
+        ..initial_cfg.clone()
+    });
+    state.config.auto_enter = true;
+    state.config.paste_mode = PasteMode::Terminal;
+    state.config.hotkey_key = "not_a_real_key".to_string();
+    state.mark_settings_dirty();
+
+    let far_future = Instant::now() + Duration::from_secs(5);
+    assert!(
+        !maybe_queue_autosave(&mut state, far_future, Duration::from_millis(600)),
+        "autosave must not commit an invalid half-typed hotkey"
+    );
+
+    state.config.hotkey_key = "f9".to_string();
+    state.mark_settings_dirty();
+    let before_debounce = state.settings_last_edit_at.unwrap() + Duration::from_millis(100);
+    assert!(
+        !maybe_queue_autosave(&mut state, before_debounce, Duration::from_millis(600)),
+        "autosave must wait until debounce elapses"
+    );
+    let after_debounce = state.settings_last_edit_at.unwrap() + Duration::from_millis(700);
+    assert!(
+        maybe_queue_autosave(&mut state, after_debounce, Duration::from_millis(600)),
+        "autosave must queue SaveConfig once edits settle"
+    );
+    assert!(!state.settings_dirty);
+    assert!(
+        state
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a, GuiAction::SaveConfig))
+    );
+
+    // 1b. Dispatching SaveConfig + ToggleTheme + ChangeUiLang and immediately shutting down
+    // via shutdown_and_drain_async must not drop in-flight writes or revert phone-B -> phone-A.
+    let mut ipc = GuiIpcClient::spawn(
+        GuiIpcConfig {
+            socket_path: env.socket_path.clone(),
+            config_path: env.config_path.clone(),
+            history_path: env.history_path.clone(),
+            reconnect_delay: Duration::from_millis(50),
+            initial_adb_scan: false,
+        },
+        egui::Context::default(),
+    );
+    state.toggle_theme();
+    state.pending_actions.push(GuiAction::ToggleTheme);
+    state
+        .pending_actions
+        .push(GuiAction::ChangeUiLang(voxlink::config::UiLang::De));
+    ipc.dispatch_actions(&mut state);
+    ipc.shutdown_and_drain_async().await;
+
+    let after_drain = Config::load(&env.config_path).expect("reload after worker drain");
+    assert_eq!(after_drain.hotkey_key, "f9");
+    assert_eq!(after_drain.theme, ThemeMode::Light);
+    assert_eq!(after_drain.ui_language, voxlink::config::UiLang::De);
+    assert_eq!(
+        after_drain.preferred_device.as_deref(),
+        Some("192.168.1.14:35253"),
+        "worker SaveConfig must preserve disk phone-B over stale GUI phone-A"
+    );
+
+    // 2. Exit flush persists dirty settings even with a half-typed hotkey (restoring valid key
+    // from disk), preserves daemon-owned preferred_device (phone-B over phone-A), and reloads daemon.
+    state.pending_actions.clear();
+    state.config.auto_enter = true;
+    state.config.hotkey_mode = HotkeyMode::Toggle;
+    state.config.hotkey_key = "broken_half_typed".to_string();
+    state.config.preferred_device = Some("192.168.1.10:11111".to_string());
+    state.mark_settings_dirty();
+
+    let flushed = flush_dirty_settings_on_exit(&mut state, &env.config_path, &env.socket_path)
+        .expect("exit flush succeeds");
+    assert!(flushed);
+    assert!(!state.settings_dirty);
+
+    let on_disk = Config::load(&env.config_path).expect("reload flushed config");
+    assert!(on_disk.auto_enter);
+    assert_eq!(on_disk.paste_mode, PasteMode::Terminal);
+    assert_eq!(on_disk.hotkey_mode, HotkeyMode::Toggle);
+    assert_eq!(
+        on_disk.hotkey_key, "f9",
+        "exit flush must preserve previous valid hotkey from disk instead of broken draft"
+    );
+    assert_eq!(
+        on_disk.preferred_device.as_deref(),
+        Some("192.168.1.14:35253"),
+        "exit flush must preserve preferred_device written on disk over stale GUI phone-A"
+    );
+
+    // Live daemon must reflect ReloadConfig triggered by exit flush.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.hotkey.mode == HotkeyMode::Toggle
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon must reload config after GUI exit flush"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    shutdown.cancel();
+    daemon_task
+        .await
+        .expect("daemon join")
+        .expect("daemon clean shutdown");
 }

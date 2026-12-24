@@ -1,6 +1,6 @@
 [Unit]
 Description=VoxLink PipeWire Virtual Mic and Wayland Voice Dictation Daemon
-After=graphical-session.target pipewire.service pipewire-pulse.service
+After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
 PartOf=graphical-session.target
 
 [Service]
