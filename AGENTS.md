@@ -3,7 +3,7 @@
 ## Versioning Policy
 - Keep VoxLink on the **`0.1.xx`** line (`0.1.1`, `0.1.2`, `0.1.3`, ...).
 - Do **not** bump to `0.2.0` or `1.0.0` without explicit owner approval.
-- Whenever bumping a patch version, keep `Cargo.toml`, `packaging/voxlink.spec`, `packaging/PKGBUILD`, and `CHANGELOG.md` aligned on the same `0.1.xx` version.
+- Whenever bumping a patch version, keep `Cargo.toml`, `packaging/voxlink.spec`, `packaging/aur/PKGBUILD`, and `CHANGELOG.md` aligned on the same `0.1.xx` version.
 
 ## Desktop Notifications
 - `DaemonEvent::Toast` carries all levels (`info`, `warn`, `error`) over IPC for GUI/HUD subscribers.

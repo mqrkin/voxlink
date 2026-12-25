@@ -3345,3 +3345,78 @@ async fn daemon_watchdog_notifies_once_when_active_virtual_mic_drops_and_stays_d
     shutdown.cancel();
     task.await.expect("daemon join").expect("daemon clean exit");
 }
+
+#[tokio::test]
+async fn daemon_status_observed_mic_drop_still_emits_disconnect_warn_toast() {
+    let env = TempDaemonEnv::new("status-observed-drop-warn");
+    let mut cfg = Config::default();
+    cfg.ui_language = voxlink::config::UiLang::Ru;
+    cfg.save(&env.config_path).expect("save config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig::default());
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(true);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(true);
+
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        // Long poll interval guarantees IpcRequest::Status observes the drop before the next tick.
+        mic_watchdog_interval: Some(Duration::from_secs(30)),
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.mic.active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mic must become active on initial watchdog tick"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+
+    // Drop the bridge, then trigger IpcRequest::Status first (which flips active=false and wakes watchdog).
+    fake_cfg.ensure_mic_no_mic.store(true, Ordering::SeqCst);
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(false);
+
+    let st = send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1))
+        .await
+        .expect("status probe");
+    assert!(matches!(st, IpcResponse::Status(s) if !s.mic.active));
+
+    let mut warn_toast = None;
+    let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_until {
+        match tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await {
+            Ok(Ok(Some(DaemonEvent::Toast { level, title, body }))) if level == "warn" => {
+                warn_toast = Some((title, body));
+                break;
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => {}
+        }
+    }
+
+    let (title, body) = warn_toast.expect("Status-observed drop must still emit warn toast");
+    assert_eq!(title, "Микрофон телефона отключился");
+    assert!(body.contains("ADB"));
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}

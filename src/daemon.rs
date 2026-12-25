@@ -572,6 +572,8 @@ struct DaemonInner {
     model_download_cancel: Option<CancellationToken>,
     mic_manually_stopped: bool,
     mic_warmup_cancel: Option<CancellationToken>,
+    mic_drop_notify_pending: bool,
+    mic_disconnect_notified: bool,
 }
 
 struct DaemonShared {
@@ -668,6 +670,8 @@ pub async fn run_daemon(opts: DaemonOptions, shutdown: CancellationToken) -> Res
             model_download_cancel: None,
             mic_manually_stopped: false,
             mic_warmup_cancel: None,
+            mic_drop_notify_pending: false,
+            mic_disconnect_notified: false,
         }),
         history: Mutex::new(history),
         backend,
@@ -1019,6 +1023,7 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
                     if inner.status.state == DaemonStateKind::Idle && inner.status.mic.active {
                         inner.status.mic.active = false;
                         inner.status.mic.scrcpy_pid = None;
+                        inner.mic_drop_notify_pending = true;
                         Some(inner.status.clone())
                     } else {
                         None
@@ -1067,6 +1072,10 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
                         if let Some(pref) = explicit_target {
                             inner.config.preferred_device = Some(pref);
                         }
+                        if mic.active {
+                            inner.mic_drop_notify_pending = false;
+                            inner.mic_disconnect_notified = false;
+                        }
                         inner.status.mic = mic;
                         inner.status.clone()
                     };
@@ -1083,6 +1092,8 @@ async fn dispatch_request(req: IpcRequest, shared: &Arc<DaemonShared>) -> IpcRes
             let cfg = {
                 let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
                 inner.mic_manually_stopped = true;
+                inner.mic_drop_notify_pending = false;
+                inner.mic_disconnect_notified = false;
                 if let Some(tok) = inner.mic_warmup_cancel.take() {
                     tok.cancel();
                 }
@@ -1992,8 +2003,6 @@ async fn run_mic_watchdog(
     let mut backoff = initial_backoff;
     let mut next_reconnect_at = tokio::time::Instant::now();
     let mut first_run = true;
-    let mut pending_drop_notify = false;
-    let mut disconnect_notified = false;
 
     loop {
         if !first_run {
@@ -2025,8 +2034,11 @@ async fn run_mic_watchdog(
         match shared.backend.probe_mic_alive(&cfg).await {
             Some(true) => {
                 backoff = initial_backoff;
-                pending_drop_notify = false;
-                disconnect_notified = false;
+                {
+                    let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    inner.mic_drop_notify_pending = false;
+                    inner.mic_disconnect_notified = false;
+                }
                 if !cached_active {
                     let mic = shared.backend.mic_status(&cfg).await;
                     let st = {
@@ -2055,6 +2067,7 @@ async fn run_mic_watchdog(
                 if inner.status.state == DaemonStateKind::Idle && inner.status.mic.active {
                     inner.status.mic.active = false;
                     inner.status.mic.scrcpy_pid = None;
+                    inner.mic_drop_notify_pending = true;
                     Some(inner.status.clone())
                 } else {
                     None
@@ -2062,7 +2075,6 @@ async fn run_mic_watchdog(
             };
             if let Some(status) = st {
                 shared.broadcast_state(status);
-                pending_drop_notify = true;
             }
         }
 
@@ -2099,14 +2111,16 @@ async fn run_mic_watchdog(
                 let mic = shared.backend.mic_status(&cfg).await;
                 if mic.active {
                     backoff = initial_backoff;
-                    pending_drop_notify = false;
-                    disconnect_notified = false;
                 } else {
                     next_reconnect_at = tokio::time::Instant::now() + backoff;
                     backoff = (backoff * 2).min(max_backoff);
                 }
                 let should_publish = {
                     let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+                    if mic.active {
+                        inner.mic_drop_notify_pending = false;
+                        inner.mic_disconnect_notified = false;
+                    }
                     if !inner.mic_manually_stopped && inner.status.mic != mic {
                         inner.status.mic = mic;
                         Some(inner.status.clone())
@@ -2138,11 +2152,9 @@ async fn run_mic_watchdog(
                 if let Some(st) = should_publish {
                     shared.broadcast_state(st);
                 }
-                if pending_drop_notify && !disconnect_notified {
+                if take_pending_mic_drop_notify(&shared) {
                     let (title, body) = mic_disconnected_toast(cfg.ui_language);
                     shared.emit_toast("warn", title, body);
-                    disconnect_notified = true;
-                    pending_drop_notify = false;
                 }
                 next_reconnect_at = tokio::time::Instant::now() + backoff;
                 backoff = (backoff * 2).min(max_backoff);
@@ -2155,11 +2167,9 @@ async fn run_mic_watchdog(
                     "virtual mic watchdog reconnect failed (retry in {}s): {err}",
                     backoff.as_secs()
                 );
-                if pending_drop_notify && !disconnect_notified {
+                if take_pending_mic_drop_notify(&shared) {
                     let (title, body) = mic_disconnected_toast(cfg.ui_language);
                     shared.emit_toast("warn", title, body);
-                    disconnect_notified = true;
-                    pending_drop_notify = false;
                 }
                 next_reconnect_at = tokio::time::Instant::now() + backoff;
                 backoff = (backoff * 2).min(max_backoff);
@@ -2249,11 +2259,37 @@ fn info_notifications_enabled_by_env() -> bool {
     std::env::var("VOXLINK_NOTIFY_ALL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn should_send_desktop_notification(enabled: bool, level: &str) -> bool {
-    if !enabled || notifications_suppressed_by_env() {
+fn take_pending_mic_drop_notify(shared: &DaemonShared) -> bool {
+    let mut inner = shared.inner.lock().expect("daemon state lock poisoned");
+    if inner.mic_drop_notify_pending && !inner.mic_disconnect_notified && !inner.mic_manually_stopped
+    {
+        inner.mic_drop_notify_pending = false;
+        inner.mic_disconnect_notified = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn should_send_desktop_notification_with(
+    enabled: bool,
+    suppressed: bool,
+    notify_all: bool,
+    level: &str,
+) -> bool {
+    if !enabled || suppressed {
         return false;
     }
-    matches!(level, "error" | "warn") || info_notifications_enabled_by_env()
+    matches!(level, "error" | "warn") || notify_all
+}
+
+fn should_send_desktop_notification(enabled: bool, level: &str) -> bool {
+    should_send_desktop_notification_with(
+        enabled,
+        notifications_suppressed_by_env(),
+        info_notifications_enabled_by_env(),
+        level,
+    )
 }
 
 fn send_desktop_notification(enabled: bool, level: &str, title: &str, body: &str) {
@@ -2292,11 +2328,14 @@ mod notification_policy_tests {
 
     #[test]
     fn desktop_notification_policy_defaults_to_warn_and_error() {
-        assert!(should_send_desktop_notification(true, "error"));
-        assert!(should_send_desktop_notification(true, "warn"));
-        assert!(!should_send_desktop_notification(true, "info"));
-        assert!(!should_send_desktop_notification(false, "error"));
-        assert!(!should_send_desktop_notification(false, "warn"));
+        assert!(should_send_desktop_notification_with(true, false, false, "error"));
+        assert!(should_send_desktop_notification_with(true, false, false, "warn"));
+        assert!(!should_send_desktop_notification_with(true, false, false, "info"));
+        assert!(should_send_desktop_notification_with(true, false, true, "info"));
+        assert!(!should_send_desktop_notification_with(true, true, true, "error"));
+        assert!(!should_send_desktop_notification_with(true, true, false, "warn"));
+        assert!(!should_send_desktop_notification_with(false, false, true, "error"));
+        assert!(!should_send_desktop_notification_with(false, false, false, "warn"));
     }
 
     #[test]
