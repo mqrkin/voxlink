@@ -609,7 +609,7 @@ impl DaemonShared {
             title: title.to_string(),
             body: body.to_string(),
         });
-        send_desktop_notification(self.notify_enabled, title, body);
+        send_desktop_notification(self.notify_enabled, level, title, body);
     }
 }
 
@@ -1609,12 +1609,8 @@ async fn run_dictation_session(
         }
         Err(err) => {
             ctx_task.abort();
-            finish_session_with_error(
-                &shared,
-                session_id,
-                "Microphone unavailable",
-                &err.to_string(),
-            );
+            let (title, body) = mic_unavailable_toast(cfg.ui_language, &err);
+            finish_session_with_error(&shared, session_id, title, &body);
             return;
         }
     };
@@ -1996,6 +1992,8 @@ async fn run_mic_watchdog(
     let mut backoff = initial_backoff;
     let mut next_reconnect_at = tokio::time::Instant::now();
     let mut first_run = true;
+    let mut pending_drop_notify = false;
+    let mut disconnect_notified = false;
 
     loop {
         if !first_run {
@@ -2027,6 +2025,8 @@ async fn run_mic_watchdog(
         match shared.backend.probe_mic_alive(&cfg).await {
             Some(true) => {
                 backoff = initial_backoff;
+                pending_drop_notify = false;
+                disconnect_notified = false;
                 if !cached_active {
                     let mic = shared.backend.mic_status(&cfg).await;
                     let st = {
@@ -2062,6 +2062,7 @@ async fn run_mic_watchdog(
             };
             if let Some(status) = st {
                 shared.broadcast_state(status);
+                pending_drop_notify = true;
             }
         }
 
@@ -2098,6 +2099,8 @@ async fn run_mic_watchdog(
                 let mic = shared.backend.mic_status(&cfg).await;
                 if mic.active {
                     backoff = initial_backoff;
+                    pending_drop_notify = false;
+                    disconnect_notified = false;
                 } else {
                     next_reconnect_at = tokio::time::Instant::now() + backoff;
                     backoff = (backoff * 2).min(max_backoff);
@@ -2135,6 +2138,12 @@ async fn run_mic_watchdog(
                 if let Some(st) = should_publish {
                     shared.broadcast_state(st);
                 }
+                if pending_drop_notify && !disconnect_notified {
+                    let (title, body) = mic_disconnected_toast(cfg.ui_language);
+                    shared.emit_toast("warn", title, body);
+                    disconnect_notified = true;
+                    pending_drop_notify = false;
+                }
                 next_reconnect_at = tokio::time::Instant::now() + backoff;
                 backoff = (backoff * 2).min(max_backoff);
             }
@@ -2146,6 +2155,12 @@ async fn run_mic_watchdog(
                     "virtual mic watchdog reconnect failed (retry in {}s): {err}",
                     backoff.as_secs()
                 );
+                if pending_drop_notify && !disconnect_notified {
+                    let (title, body) = mic_disconnected_toast(cfg.ui_language);
+                    shared.emit_toast("warn", title, body);
+                    disconnect_notified = true;
+                    pending_drop_notify = false;
+                }
                 next_reconnect_at = tokio::time::Instant::now() + backoff;
                 backoff = (backoff * 2).min(max_backoff);
             }
@@ -2171,22 +2186,128 @@ fn finish_session_with_error(shared: &DaemonShared, session_id: u64, title: &str
     finish_session_idle(shared, session_id, Some(("error", title, body)));
 }
 
+fn mic_unavailable_toast(lang: crate::config::UiLang, err: &VoxError) -> (&'static str, String) {
+    use crate::config::UiLang;
+    let title = match lang {
+        UiLang::Ru => "Микрофон недоступен",
+        UiLang::En => "Microphone unavailable",
+        UiLang::Es => "Micrófono no disponible",
+        UiLang::De => "Mikrofon nicht verfügbar",
+        UiLang::Fr => "Micro indisponible",
+        UiLang::Zh => "麦克风不可用",
+    };
+    let body = if matches!(err, VoxError::NoMicrophone) {
+        match lang {
+            UiLang::Ru => "Нет активного микрофона. Включите Отладку по Wi-Fi на телефоне, подключите USB или системный микрофон.".to_string(),
+            UiLang::En => "No microphone available. Enable Wireless Debugging on your phone, connect USB, or attach a system mic.".to_string(),
+            UiLang::Es => "No hay micrófono disponible. Activa Depuración inalámbrica en tu teléfono, conecta USB o un micrófono.".to_string(),
+            UiLang::De => "Kein Mikrofon verfügbar. Aktiviere WLAN-Debugging auf dem Telefon, verbinde USB oder ein Mikrofon.".to_string(),
+            UiLang::Fr => "Aucun micro disponible. Activez le débogage sans fil sur le téléphone, branchez l'USB ou un micro.".to_string(),
+            UiLang::Zh => "没有可用的麦克风。请在手机上开启无线调试、连接 USB 或接入系统麦克风。".to_string(),
+        }
+    } else {
+        err.to_string()
+    };
+    (title, body)
+}
+
+fn mic_disconnected_toast(lang: crate::config::UiLang) -> (&'static str, &'static str) {
+    use crate::config::UiLang;
+    match lang {
+        UiLang::Ru => (
+            "Микрофон телефона отключился",
+            "Связь по ADB прервалась. Включите Отладку по Wi-Fi или подключите USB.",
+        ),
+        UiLang::En => (
+            "Phone microphone disconnected",
+            "ADB audio link dropped. Enable Wireless Debugging or plug in USB.",
+        ),
+        UiLang::Es => (
+            "Micrófono del teléfono desconectado",
+            "Se perdió el enlace ADB. Activa Depuración inalámbrica o conecta USB.",
+        ),
+        UiLang::De => (
+            "Telefon-Mikrofon getrennt",
+            "ADB-Audioverbindung abgebrochen. Aktiviere WLAN-Debugging oder verbinde USB.",
+        ),
+        UiLang::Fr => (
+            "Micro du téléphone déconnecté",
+            "Lien audio ADB perdu. Activez le débogage sans fil ou branchez l'USB.",
+        ),
+        UiLang::Zh => (
+            "手机麦克风已断开",
+            "ADB 音频连接中断。请开启无线调试或连接 USB。",
+        ),
+    }
+}
+
 fn notifications_suppressed_by_env() -> bool {
     std::env::var("VOXLINK_NO_NOTIFY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn send_desktop_notification(enabled: bool, title: &str, body: &str) {
+fn info_notifications_enabled_by_env() -> bool {
+    std::env::var("VOXLINK_NOTIFY_ALL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn should_send_desktop_notification(enabled: bool, level: &str) -> bool {
     if !enabled || notifications_suppressed_by_env() {
+        return false;
+    }
+    matches!(level, "error" | "warn") || info_notifications_enabled_by_env()
+}
+
+fn send_desktop_notification(enabled: bool, level: &str, title: &str, body: &str) {
+    if !should_send_desktop_notification(enabled, level) {
         return;
     }
+    let level = level.to_string();
     let title = title.to_string();
     let body = body.to_string();
     tokio::task::spawn_blocking(move || {
-        let _ = notify_rust::Notification::new()
+        // Stable replace IDs keep repeated hotkey errors from stacking duplicate popups.
+        let (replace_id, urgency, timeout_ms) = match level.as_str() {
+            "error" => (0x564F_5801, notify_rust::Urgency::Critical, 5000),
+            "warn" => (0x564F_5802, notify_rust::Urgency::Normal, 4500),
+            _ => (0x564F_5803, notify_rust::Urgency::Low, 2500),
+        };
+        if let Err(err) = notify_rust::Notification::new()
+            .id(replace_id)
             .appname("VoxLink")
+            .icon("voxlink")
             .summary(&title)
             .body(&body)
-            .timeout(notify_rust::Timeout::Milliseconds(2500))
-            .show();
+            .urgency(urgency)
+            .timeout(notify_rust::Timeout::Milliseconds(timeout_ms))
+            .show()
+        {
+            tracing::debug!("desktop notification failed: {err}");
+        }
     });
+}
+
+#[cfg(test)]
+mod notification_policy_tests {
+    use super::*;
+    use crate::config::UiLang;
+
+    #[test]
+    fn desktop_notification_policy_defaults_to_warn_and_error() {
+        assert!(should_send_desktop_notification(true, "error"));
+        assert!(should_send_desktop_notification(true, "warn"));
+        assert!(!should_send_desktop_notification(true, "info"));
+        assert!(!should_send_desktop_notification(false, "error"));
+        assert!(!should_send_desktop_notification(false, "warn"));
+    }
+
+    #[test]
+    fn mic_toasts_are_actionable_in_all_supported_ui_languages() {
+        for lang in UiLang::ALL {
+            let (title, body) = mic_unavailable_toast(lang, &VoxError::NoMicrophone);
+            assert!(!title.is_empty());
+            assert!(body.contains("USB"), "missing USB hint for {lang:?}: {body}");
+            let (d_title, d_body) = mic_disconnected_toast(lang);
+            assert!(!d_title.is_empty());
+            assert!(d_body.contains("ADB"), "missing ADB hint for {lang:?}: {d_body}");
+        }
+    }
 }

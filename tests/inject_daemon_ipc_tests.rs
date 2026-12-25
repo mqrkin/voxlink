@@ -512,6 +512,7 @@ struct FakeBackendConfig {
     ensure_mic_source_override: std::sync::Mutex<Option<String>>,
     ensure_mic_calls: AtomicUsize,
     ensure_mic_reconnect_on_call: AtomicBool,
+    ensure_mic_no_mic: AtomicBool,
 }
 
 struct FakeBackend {
@@ -614,6 +615,9 @@ impl DaemonBackend for FakeBackend {
             }
             if cancel.is_cancelled() {
                 return Err(VoxError::Cancelled);
+            }
+            if state.ensure_mic_no_mic.load(Ordering::SeqCst) {
+                return Err(VoxError::NoMicrophone);
             }
             if state.ensure_mic_reconnect_on_call.load(Ordering::SeqCst) {
                 *state.probe_mic_alive_override.lock().unwrap() = Some(true);
@@ -3210,6 +3214,133 @@ async fn daemon_mic_start_persists_explicit_preferred_device_across_restart() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600);
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_dictation_without_mic_emits_localized_actionable_error_toast() {
+    let env = TempDaemonEnv::new("no-mic-error-toast");
+    let mut cfg = Config::default();
+    cfg.ui_language = voxlink::config::UiLang::Ru;
+    cfg.save(&env.config_path).expect("save config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig::default());
+    fake_cfg.ensure_mic_no_mic.store(true, Ordering::SeqCst);
+
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: None,
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+
+    let _ = send_request(&env.socket_path, IpcRequest::Toggle, Duration::from_secs(1))
+        .await
+        .expect("toggle");
+
+    let mut error_toast = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await {
+            Ok(Ok(Some(DaemonEvent::Toast { level, title, body }))) if level == "error" => {
+                error_toast = Some((title, body));
+                break;
+            }
+            Ok(Ok(Some(_))) => {}
+            _ => {}
+        }
+    }
+
+    let (title, body) = error_toast.expect("expected error toast when no mic is available");
+    assert_eq!(title, "Микрофон недоступен");
+    assert!(
+        body.contains("Wi-Fi") && body.contains("USB"),
+        "expected actionable recovery hint in toast body, got: {body}"
+    );
+
+    shutdown.cancel();
+    task.await.expect("daemon join").expect("daemon clean exit");
+}
+
+#[tokio::test]
+async fn daemon_watchdog_notifies_once_when_active_virtual_mic_drops_and_stays_down() {
+    let env = TempDaemonEnv::new("watchdog-drop-warn-once");
+    let mut cfg = Config::default();
+    cfg.ui_language = voxlink::config::UiLang::En;
+    cfg.save(&env.config_path).expect("save config");
+
+    let fake_cfg = Arc::new(FakeBackendConfig::default());
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(true);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(true);
+
+    let shutdown = CancellationToken::new();
+    let opts = DaemonOptions {
+        socket_path: env.socket_path.clone(),
+        config_path: env.config_path.clone(),
+        history_path: env.history_path.clone(),
+        backend: Some(Arc::new(FakeBackend::new(Arc::clone(&fake_cfg)))),
+        notify_enabled: false,
+        mic_watchdog_interval: Some(Duration::from_millis(30)),
+    };
+
+    let task = tokio::spawn(run_daemon(opts, shutdown.clone()));
+    wait_for_socket(&env.socket_path).await;
+
+    // Wait until initial watchdog tick marks mic active.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(IpcResponse::Status(st)) =
+            send_request(&env.socket_path, IpcRequest::Status, Duration::from_secs(1)).await
+            && st.mic.active
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mic must become active before simulating drop"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut sub = EventSubscription::connect(&env.socket_path, Duration::from_secs(1))
+        .await
+        .expect("subscribe");
+
+    // Simulate phone ADB drop where reconnect fails repeatedly.
+    fake_cfg.ensure_mic_no_mic.store(true, Ordering::SeqCst);
+    *fake_cfg.probe_mic_alive_override.lock().unwrap() = Some(false);
+    *fake_cfg.mic_active_override.lock().unwrap() = Some(false);
+
+    let mut warn_toasts = Vec::new();
+    let collect_until = tokio::time::Instant::now() + Duration::from_millis(350);
+    while tokio::time::Instant::now() < collect_until {
+        match tokio::time::timeout(Duration::from_millis(40), sub.next_event()).await {
+            Ok(Ok(Some(DaemonEvent::Toast { level, title, body }))) if level == "warn" => {
+                warn_toasts.push((title, body));
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        warn_toasts.len(),
+        1,
+        "dropped mic must emit exactly one warn toast, got: {warn_toasts:?}"
+    );
+    assert_eq!(warn_toasts[0].0, "Phone microphone disconnected");
+    assert!(warn_toasts[0].1.contains("Wireless Debugging"));
 
     shutdown.cancel();
     task.await.expect("daemon join").expect("daemon clean exit");
