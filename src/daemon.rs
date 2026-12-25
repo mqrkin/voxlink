@@ -1700,6 +1700,10 @@ async fn run_dictation_session(
         } else {
             inner.status.mic.source_name = source_name.clone();
             inner.status.mic.active = source_name == cfg.virtual_mic_name;
+            if inner.status.mic.active {
+                inner.mic_drop_notify_pending = false;
+                inner.mic_disconnect_notified = false;
+            }
             inner.status.state = DaemonStateKind::Recording;
             Some(inner.status.clone())
         }
